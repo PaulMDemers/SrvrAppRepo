@@ -2,6 +2,8 @@
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -56,6 +58,79 @@ class RepositoryTest(unittest.TestCase):
 
     def trust(self):
         self.cli("trust", self.base / "private/publisher.hex", "Local publisher")
+
+    def fixture(self, name, dependencies):
+        """Sign a minimal package with an arbitrary exact dependency list."""
+        folder = self.base / name
+        bundle = folder / "payload/apps/Test.app/Contents"
+        (bundle / "bin").mkdir(parents=True)
+        shutil.copyfile(repo.OS / "build/examples/hello-bundle/hello.elf", bundle / "bin/hello")
+        (bundle / "bin/hello").chmod(0o755)
+        app = json.loads((repo.OS / "examples/hello-bundle/manifest.json").read_text())
+        app["id"] = "example." + name
+        (bundle / "manifest.json").write_text(json.dumps(app))
+        recipe = json.loads((repo.HERE / "packages/hello/recipe.json").read_text())
+        recipe.update(id=app["id"], applications=[{"id": app["id"], "path": "apps/Test.app"}],
+                      requires=[{"id": "example." + dep, "version": "1.0.0", "revision": rev}
+                                for dep, rev in dependencies])
+        (folder / "recipe.json").write_text(json.dumps(recipe))
+        out = folder / "test.srvpkg"
+        repo.package_tool("pack", folder / "recipe.json", folder / "payload", "-o", out,
+                          "--sign-key", self.base / "private/publisher.pem")
+        return out
+
+    def test_postcard_plan_and_active_dependency(self):
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        source = self.cli("source")
+        self.assertIn(self.origin, source)
+        self.assertIn(hashlib.sha256(self.root.read_bytes()).hexdigest(), source)
+        self.assertIn("Packages: 2", source)
+        self.assertEqual(self.cli("plan", "example.postcard").splitlines(),
+                         ["Install example.hello 1.0.0-1", "Install example.postcard 1.0.0-1"])
+        self.assertIn("No installed", self.cli("list"))
+        self.cli("install", "--repo", "example.postcard")
+        self.cli("remove", "example.hello", error="dependency")
+        self.cli("remove", "example.postcard")
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.cli("update")
+        self.assertIn("Keep example.hello 1.0.0-1", self.cli("install", "--repo", "example.postcard"))
+        self.cli("install", "--repo", "example.hello", error="dependency")
+        self.assertIn("1.0.0-1", self.cli("list"))
+
+    def test_shared_transitive_dependency(self):
+        repo.publish(self.base, [self.fixture("left", [("hello", 1)]),
+                                 self.fixture("right", [("hello", 1)]),
+                                 self.fixture("both", [("left", 1), ("right", 1)])])
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        result = self.cli("install", "--repo", "example.both")
+        self.assertEqual([line.split()[1] for line in result.splitlines()],
+                         ["example.hello", "example.left", "example.right", "example.both"])
+
+    def test_failed_plans_activate_nothing(self):
+        repo.publish(self.base, [self.fixture("one", [("two", 1)]), self.fixture("two", [("one", 1)]),
+                                 self.fixture("absent", [("hello", 1), ("missing", 1)]),
+                                 self.fixture("wrong", [("hello", 2)]),
+                                 self.fixture("conflict", [("hello", 1), ("wrong", 1)])])
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        for name, reason in [("one", "cycle"), ("absent", "unavailable"), ("wrong", "unavailable"),
+                             ("conflict", "Conflicting")]:
+            with self.subTest(name=name):
+                self.cli("install", "--repo", "example." + name, error=reason)
+                self.assertIn("No installed", self.cli("list"))
+
+    def test_damaged_dependency_activates_nothing(self):
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        digest = hashlib.sha256(self.first.read_bytes()).hexdigest()
+        archive = self.public / "pool" / (digest + ".srvpkg")
+        archive.write_bytes(archive.read_bytes()[:-1] + b"x")
+        self.cli("install", "--repo", "example.postcard", error="hash mismatch")
+        self.assertIn("No installed", self.cli("list"))
 
     def test_reference_client(self):
         cache = self.base / "tuf"

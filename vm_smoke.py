@@ -42,11 +42,16 @@ def disk_image(base, origin):
     first = PROFILE + f"""mkdir -p $XDG_CONFIG_HOME $XDG_DATA_HOME $XDG_CACHE_HOME || exit 1
 srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg update {origin} /fat/repo/root.json || exit 1
+srvpkg source || exit 1
 srvpkg search Hello || exit 1
 srvpkg download example.hello /fat/repo/hello.srvpkg || exit 1
 srvpkg verify /fat/repo/hello.srvpkg || exit 1
-srvpkg install --repo example.hello || exit 1
+srvpkg plan example.postcard || exit 1
+srvpkg install --repo example.postcard || exit 1
 srvpkg list || exit 1
+srvapp run example.postcard -- --check || exit 1
+if srvpkg remove example.hello; then exit 1; fi
+srvpkg remove example.postcard || exit 1
 srvapp run example.hello -- --check || exit 1
 echo repository-install-ok
 """
@@ -102,7 +107,9 @@ def exercise(base, origin):
             send("")
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
             send("run /fat/bin/sh /fat/repo/first.sh", b"repository-install-ok", b"example.hello\t1.0.0-1",
-                 b"Downloaded example.hello", b"Bundle resource: Hello from SrvrOS!")
+                 b"Downloaded example.hello", b"Bundle resource: Hello from SrvrOS!", b"Root SHA-256:",
+                 b"Install example.hello 1.0.0-1", b"Installed example.postcard 1.0.0-1",
+                 b"Postcard from example.hello: Hello from SrvrOS!", b"exact package dependency")
             repo.publish(base, [repo.hello(base, 2)])
             send("run /fat/bin/sh /fat/repo/second.sh", b"repository-rollback-ok", b"example.hello\t1.0.0-2",
                  b"Activated example.hello 1.0.0-1", b"Bundle resource: Hello from SrvrOS!")
@@ -112,13 +119,13 @@ def exercise(base, origin):
                 vm.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 vm.kill()
-    print("PASS: native repository install, upgrade, rollback and Hello resource lookup")
+    print("PASS: dependency planning, Postcard installation, resource lookup, upgrade and rollback")
 
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
         repo.initialize(base)
-        repo.publish(base, [repo.hello(base, 1)])
+        repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
         with mirror(base) as origin:
             exercise(base, origin)

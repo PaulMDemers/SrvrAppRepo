@@ -1,15 +1,17 @@
 # SrvrAppRepo
 
 Publish signed SrvrOS profile applications to a static directory. The reference
-package is the SDK's Hello app. A publisher signs each `.srvpkg` and a separate
-set of repository keys signs the catalog with [python-tuf](https://github.com/theupdateframework/python-tuf).
+apps are the SDK's Hello and Postcard, which reads Hello's greeting.
+A publisher signs each `.srvpkg` and a separate set of repository keys
+signs the catalog with [python-tuf](https://github.com/theupdateframework/python-tuf).
 The native client uses the same package verification and profile installer as
 Files and local `srvpkg install FILE`.
 
 ## Build a development mirror
 
 Use Linux with Python 3.11+, OpenSSL 3, Make and a matched SrvrOS checkout
-with the repository client. Put it beside this directory or export
+with the repository client and dependency planner. Put it beside this
+directory or export
 `SRVROS=/absolute/path/to/SrvrOS`. Run the following from SrvrAppRepo.
 
 ```sh
@@ -18,7 +20,8 @@ python3 -m venv .venv
 make build
 .venv/bin/python repo.py init
 .venv/bin/python repo.py hello
-.venv/bin/python repo.py publish build/hello-1.0.0-1.srvpkg
+.venv/bin/python repo.py postcard
+.venv/bin/python repo.py publish build/hello-1.0.0-1.srvpkg build/postcard-1.0.0-1.srvpkg
 .venv/bin/python repo.py serve
 ```
 
@@ -33,8 +36,9 @@ the virtual environment are ignored by Git.
 
 For a disposable test, `make vm` builds the ISO and exFAT image, creates
 a separate mirror, copies its two public trust files into a temporary disk,
-and boots QEMU. It checks download, install, execution, a second release,
-rollback and execution again. The test uses an automatically assigned port.
+and boots QEMU. It checks planning, automatic installation of Hello for Postcard,
+resource lookup, refusal to remove a required package, upgrade and rollback.
+The test uses an automatically assigned port.
 
 For manual testing in an existing persistent profile, transfer **only**
 `build/private/root.json` and `build/private/publisher.hex` through an
@@ -46,6 +50,7 @@ default host port, run these commands in SrvrOS Terminal after DHCP.
 ```sh
 srvpkg trust /fat/repo/publisher.hex "Reference publisher"
 srvpkg update http://10.0.2.2:8080 /fat/repo/root.json
+srvpkg source
 srvpkg search hello
 srvpkg download example.hello /fat/hello.srvpkg
 srvpkg install --repo example.hello
@@ -55,6 +60,25 @@ srvapp run example.hello -- --check
 
 `download` is optional and requires a new output path. Installation by ID
 fetches the package directly. The expected greeting is `Hello from SrvrOS!`.
+
+### Install Postcard with its exact dependency
+
+Postcard uses the active Hello bundle's greeting at launch. Its recipe pins
+Hello 1.0.0 revision 1. On a fresh profile, the following plan prints
+`Install example.hello 1.0.0-1` followed by `Install example.postcard 1.0.0-1`.
+If Hello is already active at that release, the first line says `Keep`.
+
+```sh
+srvpkg plan example.postcard
+srvpkg install --repo example.postcard
+srvapp run example.postcard -- --check
+```
+
+The check reads the installed resource. To display the postcard on the
+desktop use `srvapp open example.postcard`. The preview downloads and
+verifies the required packages without activating them. Installation repeats
+verification and activates dependencies first. Each activation commits
+separately. A storage failure may leave completed dependencies installed.
 
 ### Publish an upgrade
 
@@ -67,7 +91,9 @@ only packages verified by the development publisher public key.
 .venv/bin/python repo.py publish build/hello-1.0.0-2.srvpkg
 ```
 
-Refresh and switch releases in the same guest profile.
+Postcard protects its exact dependency. If you installed it, run
+`srvpkg remove example.postcard` before upgrading Hello. Refresh and
+switch releases in the same guest profile.
 
 ```sh
 srvpkg update
@@ -77,11 +103,20 @@ srvpkg rollback example.hello
 srvpkg list
 ```
 
+The catalog advertises one release per ID. After publishing Hello revision 2,
+a fresh profile needs a matching Postcard release or a mirror that still lists
+Hello revision 1. An installed revision 1 continues to satisfy the original
+Postcard recipe. The publisher currently permits incomplete catalogs.
+
 ## Publication contract
 
 - `packages/hello/recipe.json` describes a profile package. The OS builds
   the example executable and supplies the manifest, greeting, packer and
   bundle validator. Only the staged executable is stripped of debug data.
+- `packages/postcard/` contains a native app, a bundle manifest, a package
+  recipe and a makefile fragment. It builds against the OS SDK from the sibling
+  checkout. Required releases come from the signed package manifest, so
+  Postcard uses the same repository metadata format as Hello.
 - `pool/<sha256>.srvpkg` is immutable. Each package ID has one current release.
   The private catalog rejects downgrades and replacement of a release with
   different bytes. Old archives remain available for clients with older indexes.
@@ -106,7 +141,8 @@ root and one numeric IPv4 HTTP origin per profile, canonical compact TUF
 1.0.31 metadata, one Ed25519 key per role, and up to 128 current releases in
 a 64 KiB index. It checks expiry and generation rollback using the stored
 catalog. HTTP exposes requests and permits disruption. The native client
-does not implement root rotation, delegations, HTTPS, automatic dependency
-resolution or system installation. Install required exact releases separately.
+resolves exact dependencies within a limit of 16 downloads and 64 MiB of
+expanded archives. Root rotation, delegations, HTTPS, version ranges and
+system installation remain open.
 The development publisher keeps all roles on one host. Separate key custody,
 trusted time and a rotation procedure are prerequisites for public operation.

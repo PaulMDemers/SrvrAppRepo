@@ -1,0 +1,11 @@
+{
+  "id": "example.postcard",
+  "name": "Postcard",
+  "version": "1.0.0",
+  "revision": 1,
+  "platform": "x86_64-srvros",
+  "abi": "srvros-static-1",
+  "scope": "profile",
+  "requires": [{"id": "example.hello", "version": "1.0.0", "revision": 1}],
+  "applications": [{"id": "example.postcard", "path": "apps/Postcard.app"}]
+}

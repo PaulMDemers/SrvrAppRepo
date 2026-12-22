@@ -67,28 +67,38 @@ def package_tool(*args):
     return subprocess.check_output([sys.executable, OS / "tools/srvpkg.py", *args], cwd=OS)
 
 
-def hello(base, revision):
-    example = OS / "examples/hello-bundle"
-    recipe = json.loads((HERE / "packages/hello/recipe.json").read_bytes())
+def build_app(base, name, revision):
+    assets = HERE / "packages" / name
+    recipe = json.loads((assets / "recipe.json").read_bytes())
     recipe["revision"] = revision
-    out = base / f"hello-{recipe['version']}-{revision}.srvpkg"
+    if name == "hello":
+        assets = OS / "examples/hello-bundle"
+        executable = OS / "build/examples/hello-bundle/hello.elf"
+    else:
+        executable = OS / "build/srvrapprepo" / f"{name}.elf"
+    out = base / f"{name}-{recipe['version']}-{revision}.srvpkg"
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         work = Path(tmp)
         payload = work / "payload"
-        contents = payload / "apps/Hello.app/Contents"
-        binary = contents / "bin/hello"
+        contents = payload / recipe["applications"][0]["path"] / "Contents"
+        binary = contents / "bin" / name
         binary.parent.mkdir(parents=True)
-        shutil.copyfile(OS / "build/examples/hello-bundle/hello.elf", binary)
+        shutil.copyfile(executable, binary)
         binary.chmod(0o755)
         subprocess.run([sys.executable, OS / "tools/pack_runtime_elf.py", binary.parent], check=True)
-        (contents / "resources").mkdir()
-        shutil.copyfile(example / "greeting.txt", contents / "resources/greeting.txt")
-        shutil.copyfile(example / "manifest.json", contents / "manifest.json")
+        if name == "hello":
+            (contents / "resources").mkdir()
+            shutil.copyfile(assets / "greeting.txt", contents / "resources/greeting.txt")
+        shutil.copyfile(assets / "manifest.json", contents / "manifest.json")
         source = work / "recipe.json"
         source.write_text(json.dumps(recipe))
         package_tool("pack", source, payload, "-o", out, "--sign-key", base / "private/publisher.pem")
     print(out)
     return out
+
+
+def hello(base, revision):
+    return build_app(base, "hello", revision)
 
 
 def release(item):
@@ -167,15 +177,17 @@ def main():
     parser.add_argument("--base", type=Path, default=HERE / "build")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="generate local development keys once")
-    commands.add_parser("hello", help="pack Hello from the cross-build").add_argument("--revision", type=int, default=1)
+    for name in ("hello", "postcard"):
+        command = commands.add_parser(name, help=f"pack {name} from the cross-build")
+        command.add_argument("--revision", type=int, default=1)
     commands.add_parser("publish", help="add signed packages or refresh expiry").add_argument("archives", nargs="*", type=Path)
     commands.add_parser("serve", help="serve the public tree on loopback").add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
     base = args.base.resolve()
     if args.command == "init":
         initialize(base)
-    elif args.command == "hello":
-        hello(base, args.revision)
+    elif args.command in ("hello", "postcard"):
+        build_app(base, args.command, args.revision)
     elif args.command == "publish":
         publish(base, [p.resolve() for p in args.archives])
     else:
