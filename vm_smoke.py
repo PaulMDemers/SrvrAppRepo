@@ -44,7 +44,7 @@ def mirror(base):
             server.shutdown()
 
 
-def system_iso(base):
+def system_iso(base, policy):
     """Append a throwaway root only to a private copy of the boot archive."""
     build = repo.OS / "build"
     archive = base / "initramfs.tar"
@@ -58,7 +58,11 @@ def system_iso(base):
                 anchors = data.read() + (base / "private/tls/ca.pem").read_bytes()
                 member.size = len(anchors)
                 data = io.BytesIO(anchors)
+            if policy and member.name == "./etc/ssl/ca-update.conf":
+                continue
             dst.addfile(member, data)
+        if policy:
+            dst.add(policy, arcname="./etc/ssl/ca-update.conf")
     iso = base / "guest.iso"
     # This QEMU fixture boots the BIOS El Torito image only.
     boot = build / "iso_root/boot"
@@ -113,9 +117,14 @@ echo repository-rollback-ok
     return disk
 
 
-def exercise(base, origin, system):
+def exercise(base, origin, system, automatic):
+    policy = None
+    if automatic:
+        repo.initialize_keys(base / "private/ca", repo.ROLES)
+        repo.ca_publish(base, base / "private/tls/ca.pem")
+        policy = repo.ca_config(base, origin)
     disk = disk_image(base, origin, system)
-    iso = system_iso(base) if system else repo.OS / "build/srvros-x86_64.iso"
+    iso = system_iso(base, policy) if system else repo.OS / "build/srvros-x86_64.iso"
     trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
     cmd = ["qemu-system-x86_64", *accel, "-M", "q35", "-m", "512M",
@@ -151,11 +160,18 @@ def exercise(base, origin, system):
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
             send("run /fat/bin/sh /fat/repo/first.sh", b"repository-install-ok", b"example.hello\t1.0.0-1",
                  b"TLS handshake or certificate verification failed", trust,
+                 b"Activated system CA generation 1." if automatic else b"Repository generation 1:",
                  b"Downloaded example.hello", b"Bundle resource: Hello from SrvrOS!", b"Root SHA-256:",
                  b"Install example.hello 1.0.0-1", b"Installed example.postcard 1.0.0-1",
                  b"Postcard from example.hello: Hello from SrvrOS!", b"exact package dependency")
+            if automatic:
+                bundle = base / "next.pem"
+                public = repo.OS / "initramfs/etc/ssl/certs/ca-certificates.crt"
+                bundle.write_bytes(public.read_bytes() + (base / "private/tls/ca.pem").read_bytes())
+                repo.ca_publish(base, bundle)
             repo.publish(base, [repo.hello(base, 2)])
             send("run /fat/bin/sh /fat/repo/second.sh", b"repository-rollback-ok", b"example.hello\t1.0.0-2",
+                 b"Activated system CA generation 2." if automatic else b"Repository generation 2:",
                  b"Activated example.hello 1.0.0-1", b"Bundle resource: Hello from SrvrOS!")
         finally:
             vm.terminate()
@@ -169,6 +185,7 @@ def exercise(base, origin, system):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
+    parser.add_argument("--auto-ca", action="store_true", help="activate two signed CA generations")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
@@ -177,4 +194,4 @@ if __name__ == "__main__":
         mirror_tls.initialize(base / "private/other")
         repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
         with mirror(base) as origin:
-            exercise(base, origin, args.system_ca)
+            exercise(base, origin, args.system_ca or args.auto_ca, args.auto_ca)

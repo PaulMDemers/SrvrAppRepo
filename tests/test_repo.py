@@ -120,6 +120,110 @@ class RepositoryTest(unittest.TestCase):
                 self.assertEqual(requests, [])
                 self.assertIn(self.origin, self.cli("source"))
 
+    def ca_channel(self):
+        tls = self.base / "private/tls"
+        mirror_tls.initialize(tls)
+        other = self.base / "private/other"
+        mirror_tls.initialize(other)
+        url, requests = self.tls_mirror(tls)
+        self.ca = tls / "ca.pem"
+        self.other = other / "ca.pem"
+        self.bundle = self.base / "roots.pem"
+        self.bundle.write_bytes(self.ca.read_bytes() + self.other.read_bytes())
+        repo.initialize_keys(self.base / "private/ca", repo.ROLES)
+        repo.ca_publish(self.base, self.bundle)
+        self.policy = repo.ca_config(self.base, url)
+        self.store = self.base / "ca-store"
+        self.record = self.store / "active"
+        self.env.update(SSL_CERT_FILE=str(self.ca), SRVPKG_TEST_CA_POLICY=str(self.policy),
+                        SRVPKG_TEST_CA_STORE=str(self.store))
+        return url, requests
+
+    def test_automatic_ca_updates_shared_and_isolated(self):
+        url, requests = self.ca_channel()
+        alternate, _ = self.tls_mirror(self.other.parent)
+        self.assertIn("Activated system CA generation 1", self.cli("update", alternate, self.root))
+        self.assertTrue(self.record.read_bytes().endswith(self.bundle.read_bytes()))
+        first = self.env.copy()
+        home = self.base / "second"
+        home.mkdir()
+        self.env.update(HOME=str(home), SRVROS_DESKTOP_HOME=str(home),
+                        XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
+                        XDG_CACHE_HOME=str(home / ".cache"),
+                        SRVROS_PROFILE_ID="22345678-1234-4234-8234-123456789abc")
+        requests.clear()
+        self.cli("update", url, self.root)
+        self.assertFalse(any(path.startswith("/trust/pool/") for path in requests))
+        repo.ca_publish(self.base, self.ca)
+        self.assertIn("Activated system CA generation 2", self.cli("update"))
+        self.env = first
+        self.cli("download", "example.hello", self.base / "failed", error="TLS handshake")
+        requests.clear()
+        self.cli("update", alternate, self.root, self.other)
+        self.cli("update")
+        self.assertEqual(requests, [])
+
+    def test_ca_renewal_reuses_verified_bytes(self):
+        url, requests = self.ca_channel()
+        self.cli("update", url, self.root)
+        repo.ca_publish(self.base, self.bundle)
+        requests.clear()
+        self.assertIn("Activated system CA generation 2", self.cli("update"))
+        self.assertFalse(any(path.startswith("/trust/pool/") for path in requests))
+        self.record.unlink()
+        self.cli("download", "example.hello", self.base / "failed", error="Run srvpkg update")
+
+    def test_ca_bad_updates_preserve_prior_generation(self):
+        url, requests = self.ca_channel()
+        self.cli("update", url, self.root)
+        saved = self.record.read_bytes()
+        trust = self.public / "trust"
+        metadata = trust / "metadata"
+        old = {p.name: p.read_bytes() for p in metadata.iterdir()}
+        self.store.joinpath("pending").write_bytes(b"interrupted")
+        repo.ca_publish(self.base, self.other)
+        self.cli("update", error="cannot confirm")
+        self.assertEqual(saved, self.record.read_bytes())
+        repo.ca_publish(self.base, self.ca)
+        pem = trust / "pool" / (hashlib.sha256(self.ca.read_bytes()).hexdigest() + ".pem")
+        pem.write_bytes(b"X" + self.ca.read_bytes()[1:])
+        self.cli("update", error="digest")
+        self.assertEqual(saved, self.record.read_bytes())
+        pem.write_bytes(self.ca.read_bytes())
+        self.cli("update")
+        saved = self.record.read_bytes()
+        self.assertFalse(self.store.joinpath("pending").exists())
+        for name, data in old.items():
+            (metadata / name).write_bytes(data)
+        self.cli("update", error="CA rollback")
+        repo.ca_publish(self.base, self.bundle, datetime.now(timezone.utc) - timedelta(days=2))
+        self.cli("update", error="expired timestamp")
+        for path in self.metadata.glob("*.json"):
+            shutil.copyfile(path, metadata / path.name)
+        self.cli("update", error="timestamp")
+        self.assertEqual(saved, self.record.read_bytes())
+        self.record.write_bytes(saved[:-1] + b"x")
+        requests.clear()
+        self.cli("update", error="stored CA update")
+        self.cli("download", "example.hello", self.base / "failed", error="stored CA update")
+        self.assertEqual(requests, [])
+
+    def test_ca_publisher_and_image_policy(self):
+        url, requests = self.ca_channel()
+        for bad in [self.origin, url + "/path", "https://bad..name", "https://localhost:65536"]:
+            with self.assertRaises(ValueError):
+                repo.ca_config(self.base, bad)
+        for path in [self.ca.with_name("server-key.pem"), self.ca.with_name("server.pem")]:
+            with self.assertRaises(ValueError):
+                repo.ca_publish(self.base, path)
+        self.policy.write_bytes(self.policy.read_bytes().replace(b"\n1\n", b"\n2\n"))
+        self.cli("update", url, self.root, error="CA rollback")
+        self.assertFalse(self.record.exists())
+        requests.clear()
+        self.policy.write_bytes(self.policy.read_bytes().replace(b"https:", b"http:"))
+        self.cli("update", url, self.root, error="CA update policy")
+        self.assertEqual(requests, [])
+
     def test_system_ca_refresh_and_rotation(self):
         tls = self.base / "private/tls"
         mirror_tls.initialize(tls)
