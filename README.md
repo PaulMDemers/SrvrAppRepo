@@ -10,7 +10,7 @@ Files and local `srvpkg install FILE`.
 ## Build a development mirror
 
 Use Linux with Python 3.11+, OpenSSL 3, Make and a matched SrvrOS checkout
-with the repository client and dependency planner. Put it beside this
+with the HTTPS repository client and dependency planner. Put it beside this
 directory or export
 `SRVROS=/absolute/path/to/SrvrOS`. Run the following from SrvrAppRepo.
 
@@ -19,37 +19,53 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 make build
 .venv/bin/python repo.py init
+.venv/bin/python repo.py tls-init
 .venv/bin/python repo.py hello
 .venv/bin/python repo.py postcard
 .venv/bin/python repo.py publish build/hello-1.0.0-1.srvpkg build/postcard-1.0.0-1.srvpkg
-.venv/bin/python repo.py serve
+.venv/bin/python repo.py serve --https
 ```
 
-Run `init` once per mirror. The development keys and publisher state are in
+Run `init` and `tls-init` once per mirror. For an existing mirror, run only
+`tls-init` to add HTTPS. The development keys and publisher state are in
 `build/private/`. Keep that directory private and backed up. Only
 `build/public/` belongs on a static server. The demonstration server binds
-to loopback on port 8080. Stop it with Ctrl+C. Use `--base /path` before
+to loopback on port 8443 for HTTPS. Stop it with Ctrl+C. Use `--base /path` before
 a subcommand for a separate mirror. All generated files under `build/` and
 the virtual environment are ignored by Git.
+
+### Development certificates
+
+`tls-init` creates a dedicated test CA, discards its issuing key and writes a
+30-day server certificate and private key under `build/private/tls/`. The
+certificate covers `localhost`, `127.0.0.1` and QEMU's `10.0.2.2`. Keep
+`server-key.pem` on the host. The server presents `server.pem`. Transfer
+only `ca.pem` from this directory to the client. To renew, move the old
+TLS directory to private storage, repeat `tls-init` and supply the new public
+CA alongside the original TUF root on the next explicit HTTPS update.
 
 ## Use the repository
 
 For a disposable test, `make vm` builds the ISO and exFAT image, creates
-a separate mirror, copies its two public trust files into a temporary disk,
-and boots QEMU. It checks planning, automatic installation of Hello for Postcard,
+a separate mirror, copies public trust files into a temporary disk,
+and boots QEMU with a virtio RNG. It checks CA rejection, HTTPS refresh,
+planning, automatic installation of Hello for Postcard,
 resource lookup, refusal to remove a required package, upgrade and rollback.
 The test uses an automatically assigned port.
 
 For manual testing in an existing persistent profile, transfer **only**
-`build/private/root.json` and `build/private/publisher.hex` through an
-independently trusted channel. Check their file hashes against the output of
-`init`. The root authorizes metadata. The publisher key authorizes installed
-code. Keep the guest UTC clock accurate. With QEMU user networking and the
-default host port, run these commands in SrvrOS Terminal after DHCP.
+`build/private/root.json`, `build/private/publisher.hex` and
+`build/private/tls/ca.pem` through an independently trusted channel. Check
+their file hashes against the output of `init` and `tls-init`. The root
+authorizes metadata. The publisher key authorizes installed code. The CA
+authenticates the HTTPS server. Keep the guest UTC clock accurate and
+provide a source of kernel entropy such as a virtio RNG. With QEMU user
+networking and the default host port, run these commands in SrvrOS Terminal
+after DHCP.
 
 ```sh
 srvpkg trust /fat/repo/publisher.hex "Reference publisher"
-srvpkg update http://10.0.2.2:8080 /fat/repo/root.json
+srvpkg update https://10.0.2.2:8443 /fat/repo/root.json /fat/repo/ca.pem
 srvpkg source
 srvpkg search hello
 srvpkg download example.hello /fat/hello.srvpkg
@@ -137,12 +153,15 @@ Postcard recipe. The publisher currently permits incomplete catalogs.
 ## Scope
 
 This is a local development mirror. The native client supports one pinned
-root and one numeric IPv4 HTTP origin per profile, canonical compact TUF
+root and one HTTPS origin per profile, canonical compact TUF
 1.0.31 metadata, one Ed25519 key per role, and up to 128 current releases in
 a 64 KiB index. It checks expiry and generation rollback using the stored
-catalog. HTTP exposes requests and permits disruption. The native client
+catalog. HTTPS supports DNS names and IPv4, TLS 1.2 and 1.3, and a supplied
+PEM CA file up to 8 KiB. The client saves that file with the catalog and
+refuses subsequent HTTP downgrades. For older local HTTP fixtures, use
+`repo.py serve` on port 8080 and a separate test profile. The native client
 resolves exact dependencies within a limit of 16 downloads and 64 MiB of
-expanded archives. Root rotation, delegations, HTTPS, version ranges and
+expanded archives. TUF root rotation, delegations, version ranges and
 system installation remain open.
 The development publisher keeps all roles on one host. Separate key custody,
 trusted time and a rotation procedure are prerequisites for public operation.

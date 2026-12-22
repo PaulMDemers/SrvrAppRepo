@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -15,6 +16,7 @@ import unittest
 from tuf.ngclient import Updater
 
 import repo
+import mirror_tls
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -58,6 +60,77 @@ class RepositoryTest(unittest.TestCase):
 
     def trust(self):
         self.cli("trust", self.base / "private/publisher.hex", "Local publisher")
+
+    def tls_mirror(self, directory, version=None):
+        requests = []
+
+        class RecordingHandler(QuietHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                super().do_GET()
+
+        handler = partial(RecordingHandler, directory=str(self.public))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        context = mirror_tls.context(directory)
+        if version is not None:
+            context.minimum_version = context.maximum_version = version
+        server.socket = context.wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        return f"https://127.0.0.1:{server.server_port}", requests
+
+    def test_https_refresh_and_install(self):
+        tls = self.base / "private/tls"
+        mirror_tls.initialize(tls)
+        ca = tls / "ca.pem"
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        for version, host in [(ssl.TLSVersion.TLSv1_2, "127.0.0.1"), (ssl.TLSVersion.TLSv1_3, "localhost")]:
+            with self.subTest(version=version):
+                url, requests = self.tls_mirror(tls, version)
+                url = url.replace("127.0.0.1", host)
+                self.cli("update", url, self.root, ca)
+                self.assertEqual(requests, ["/metadata/timestamp.json", "/metadata/snapshot.json",
+                                            "/metadata/targets.json"])
+                self.assertIn(url, self.cli("source"))
+                self.assertIn(hashlib.sha256(ca.read_bytes()).hexdigest(), self.cli("source"))
+                self.cli("update", self.origin, self.root, error="downgrade")
+                self.cli("update", url, self.root, error="CA certificate")
+                out = self.base / ("hello-" + host)
+                self.cli("download", "example.hello", out)
+                self.assertEqual(out.read_bytes(), self.first.read_bytes())
+        ca.unlink()
+        self.cli("update")
+        self.cli("install", "--repo", "example.hello")
+        self.assertIn("example.hello", self.cli("list"))
+
+    def test_https_rejects_untrusted_peers_before_http(self):
+        self.cli("update", self.origin, self.root)
+        other = self.base / "private/other"
+        mirror_tls.initialize(other)
+        for case, settings in [("untrusted", {}), ("expired", {"days": -1}),
+                               ("name", {"addresses": (), "hostname": "elsewhere.test"})]:
+            with self.subTest(case=case):
+                directory = self.base / "private" / case
+                mirror_tls.initialize(directory, **settings)
+                url, requests = self.tls_mirror(directory)
+                ca = other / "ca.pem" if case == "untrusted" else directory / "ca.pem"
+                self.cli("update", url, self.root, ca, error="TLS handshake")
+                self.assertEqual(requests, [])
+                self.assertIn(self.origin, self.cli("source"))
+
+    def test_https_requires_explicit_origin_and_public_ca(self):
+        tls = self.base / "private/tls"
+        mirror_tls.initialize(tls)
+        url, requests = self.tls_mirror(tls)
+        self.cli("update", url, self.root, error="CA certificate")
+        self.cli("update", url, self.root, tls / "server-key.pem", error="public PEM")
+        self.cli("update", self.origin, self.root, tls / "ca.pem", error="only for HTTPS")
+        for bad in (url + "/", url + "?query", url.replace("//", "//name@"),
+                    "https://", "https://bad..name:443", "https://localhost:65536"):
+            self.cli("update", bad, self.root, tls / "ca.pem", error="without a path")
+        self.assertEqual(requests, [])
 
     def fixture(self, name, dependencies):
         """Sign a minimal package with an arbitrary exact dependency list."""
