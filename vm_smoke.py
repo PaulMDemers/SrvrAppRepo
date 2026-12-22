@@ -74,7 +74,7 @@ def system_iso(base, policy):
     return iso
 
 
-def disk_image(base, origin, system):
+def disk_image(base, origin, system, background):
     update = f"srvpkg update {origin} /fat/repo/root.json"
     if not system:
         update = f"if {update}; then exit 1; fi\n{update} /fat/repo/ca.pem"
@@ -104,26 +104,59 @@ srvpkg list || exit 1
 srvapp run example.hello -- --check || exit 1
 echo repository-rollback-ok
 """
-    image = ExfatFixture((repo.OS / "build/srvros.exfat").read_bytes())
-    image.add_directory_files("repo", {
-        **({} if system else {"ca.pem": (base / "private/tls/ca.pem").read_bytes()}),
-        "other.pem": (base / "private/other/ca.pem").read_bytes(),
-        "root.json": (base / "private/root.json").read_bytes(),
-        "publisher.hex": (base / "private/publisher.hex").read_bytes(),
-        "first.sh": first.encode(), "second.sh": second.encode(),
-    })
+    if background:
+        # The test policy lives only in the disposable boot archive. Generate
+        # a paired system disk with the same service default as a policy build.
+        source = base / "scheduled.exfat"
+        subprocess.run(["make", "-C", repo.OS, f"EXFAT_IMAGE={source}", "CA_REFRESH_ENABLED=1",
+                        source], check=True)
+    else:
+        source = repo.OS / "build/srvros.exfat"
+    image = ExfatFixture(source.read_bytes())
+    if background:
+        image.add_directory_files("repo", {
+            "disable.sh": b"service ca-refresh check-config\nservice disable ca-refresh\n",
+        })
+    else:
+        image.add_directory_files("repo", {
+            **({} if system else {"ca.pem": (base / "private/tls/ca.pem").read_bytes()}),
+            "other.pem": (base / "private/other/ca.pem").read_bytes(),
+            "root.json": (base / "private/root.json").read_bytes(),
+            "publisher.hex": (base / "private/publisher.hex").read_bytes(),
+            "first.sh": first.encode(), "second.sh": second.encode(),
+        })
     disk = base / "guest.exfat"
     disk.write_bytes(image.data)
     return disk
 
 
-def exercise(base, origin, system, automatic):
+def scheduled_refresh(timestamp, original, send):
+    def wait_for_log(path, marker):
+        until = time.monotonic() + 90
+        while time.monotonic() < until:
+            output = send("run /fat/bin/cat /fat/var/log/" + path)
+            if marker in output:
+                return output
+            time.sleep(2)
+        raise RuntimeError(f"missing service log {marker!r}")
+
+    wait_for_log("ca-refresh.log", b"Retrying in 15 seconds.")
+    repo.replace(timestamp, original)
+    log = wait_for_log("ca-refresh.log", b"Next check in 21600 seconds.")
+    if log.count(b"Activated system CA generation 1.") != 1:
+        raise RuntimeError("expected exactly one scheduled activation")
+    send("run /fat/bin/sh /fat/repo/disable.sh", b"ca-refresh config ok", b"ca-refresh disabled")
+    wait_for_log("svscan.log", b"ca-refresh disabled stop")
+    print("PASS: supervised CA retry, activation, six-hour schedule and disable without a profile")
+
+
+def exercise(base, origin, system, automatic, background):
     policy = None
     if automatic:
         repo.initialize_keys(base / "private/ca", repo.ROLES)
         repo.ca_publish(base, base / "private/tls/ca.pem")
         policy = repo.ca_config(base, origin)
-    disk = disk_image(base, origin, system)
+    disk = disk_image(base, origin, system, background)
     iso = system_iso(base, policy) if system else repo.OS / "build/srvros-x86_64.iso"
     trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
@@ -135,6 +168,11 @@ def exercise(base, origin, system, automatic):
            "-device", "virtio-rng-pci,rng=rng0,disable-legacy=on",
            "-netdev", "user,id=net0", "-device", "e1000,netdev=net0",
            "-serial", "stdio", "-display", "none", "-monitor", "none", "-no-reboot"]
+    if background:
+        # Withhold metadata before boot. Only the supervisor initiates traffic.
+        timestamp = base / "public/trust/metadata/timestamp.json"
+        original = timestamp.read_bytes()
+        timestamp.unlink()
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as vm:
         def send(command, *markers, timeout=240):
             if command:
@@ -154,10 +192,13 @@ def exercise(base, origin, system, automatic):
             for marker in markers:
                 if marker not in output:
                     raise RuntimeError(f"missing guest output {marker!r}")
+            return output
 
         try:
             send("")
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
+            if background:
+                return scheduled_refresh(timestamp, original, send)
             send("run /fat/bin/sh /fat/repo/first.sh", b"repository-install-ok", b"example.hello\t1.0.0-1",
                  b"TLS handshake or certificate verification failed", trust,
                  b"Activated system CA generation 1." if automatic else b"Repository generation 1:",
@@ -186,6 +227,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
     parser.add_argument("--auto-ca", action="store_true", help="activate two signed CA generations")
+    parser.add_argument("--background-ca", action="store_true", help="check supervised refresh without a profile")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
@@ -194,4 +236,5 @@ if __name__ == "__main__":
         mirror_tls.initialize(base / "private/other")
         repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
         with mirror(base) as origin:
-            exercise(base, origin, args.system_ca or args.auto_ca, args.auto_ca)
+            automatic = args.auto_ca or args.background_ca
+            exercise(base, origin, args.system_ca or automatic, automatic, args.background_ca)
