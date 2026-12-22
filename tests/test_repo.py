@@ -61,12 +61,14 @@ class RepositoryTest(unittest.TestCase):
     def trust(self):
         self.cli("trust", self.base / "private/publisher.hex", "Local publisher")
 
-    def tls_mirror(self, directory, version=None):
+    def tls_mirror(self, directory, version=None, before_get=None):
         requests = []
 
         class RecordingHandler(QuietHandler):
             def do_GET(self):
                 requests.append(self.path)
+                if before_get:
+                    before_get(self.path)
                 super().do_GET()
 
         handler = partial(RecordingHandler, directory=str(self.public))
@@ -79,6 +81,96 @@ class RepositoryTest(unittest.TestCase):
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
         self.addCleanup(server.shutdown)
         return f"https://127.0.0.1:{server.server_port}", requests
+
+    def test_automatic_catalog_refresh_is_metadata_only(self):
+        tls = self.base / "private/tls"
+        mirror_tls.initialize(tls)
+        url, requests = self.tls_mirror(tls)
+        self.cli("update", self.origin, self.root)
+        self.cli("auto-refresh", "enable", error="requires HTTPS")
+        self.cli("update", url, self.root, tls / "ca.pem")
+        requests.clear()
+        self.cli("auto-refresh", "check", error="disabled")
+        self.assertIn("disabled", self.cli("auto-refresh", "status"))
+        self.assertEqual(requests, [])
+        self.cli("auto-refresh", "enable")
+        self.assertIn("enabled", self.cli("auto-refresh", "status"))
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.cli("auto-refresh", "check")
+        self.assertEqual(requests, ["/metadata/timestamp.json", "/metadata/snapshot.json",
+                                    "/metadata/targets.json"])
+        self.assertIn("1.0.0-2", self.cli("search", "hello"))
+        self.assertIn("No installed", self.cli("list"))
+        active = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/active"
+        stamp = active.stat().st_ino
+        self.cli("auto-refresh", "check")
+        self.assertEqual(active.stat().st_ino, stamp)
+        before = active.read_bytes()
+        (self.metadata / "targets.json").write_bytes(b"{}")
+        self.cli("auto-refresh", "check", error="mismatch")
+        self.assertEqual(active.read_bytes(), before)
+        self.assertIn("1.0.0-2", self.cli("search", "hello"))
+        repo.publish(self.base, [])
+        self.cli("update", url.replace("127.0.0.1", "localhost"), self.root, tls / "ca.pem")
+        self.assertIn("disabled", self.cli("auto-refresh", "status"))
+        self.cli("auto-refresh", "check", error="disabled")
+
+    def test_catalog_uses_system_trust_without_refreshing_it(self):
+        url, requests = self.ca_channel()
+        self.cli("update", url, self.root)
+        self.cli("auto-refresh", "enable")
+        previous = self.record.read_bytes()
+        repo.ca_publish(self.base, self.ca)
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        requests.clear()
+        self.cli("auto-refresh", "check")
+        self.assertIn("1.0.0-2", self.cli("search", "hello"))
+        self.assertEqual(self.record.read_bytes(), previous)
+        self.assertFalse(any(path.startswith("/trust/") for path in requests))
+        self.assertIn("Activated system CA generation 2", self.cli("update"))
+        self.assertIn("enabled", self.cli("auto-refresh", "status"))
+        self.cli("update", url, self.root, self.ca)
+        requests.clear()
+        self.cli("auto-refresh", "check", error="disabled")
+        self.assertEqual(requests, [])
+
+    def test_automatic_catalog_yields_to_foreground_changes(self):
+        tls = self.base / "private/tls"
+        mirror_tls.initialize(tls)
+        waiting = threading.Event()
+        release = threading.Event()
+
+        def pause(path):
+            if path == "/metadata/targets.json" and not waiting.is_set():
+                waiting.set()
+                release.wait(timeout=12)
+
+        url, _ = self.tls_mirror(tls, before_get=pause)
+        waiting.set()
+        self.cli("update", url, self.root, tls / "ca.pem")
+        self.cli("auto-refresh", "enable")
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        for action, failure in [("disable", "settings changed"), ("update", "Catalog changed")]:
+            waiting.clear()
+            release.clear()
+            with subprocess.Popen([repo.OS / "build/tools/srvpkg-host", "auto-refresh", "check"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    self.assertTrue(waiting.wait(timeout=5))
+                    self.assertIn("1.0.0-1", self.cli("search", "hello"))
+                    if action == "disable":
+                        self.cli("auto-refresh", "disable")
+                    else:
+                        self.cli("update")
+                finally:
+                    release.set()
+                _, stderr = proc.communicate(timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(failure, stderr)
+            if action == "disable":
+                self.assertIn("1.0.0-1", self.cli("search", "hello"))
+                self.cli("auto-refresh", "enable")
+        self.assertIn("1.0.0-2", self.cli("search", "hello"))
 
     def test_https_refresh_and_install(self):
         tls = self.base / "private/tls"
