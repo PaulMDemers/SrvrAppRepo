@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "id": "example.postcard",
+  "name": "Postcard",
+  "version": "1.0.0",
+  "entry": "bin/postcard",
+  "platform": "x86_64-srvros",
+  "sdk": 1
+}
