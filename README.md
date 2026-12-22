@@ -154,6 +154,30 @@ The test withholds the timestamp, restores it after the worker logs a
 retry, checks activation and the next interval, and disables the service.
 It runs without a profile or a foreground package command.
 
+### Automatic app catalog refresh
+
+After configuring the HTTPS mirror with `srvpkg update`, opt in from
+the persistent profile where you want to keep the catalog current.
+
+```sh
+srvpkg auto-refresh enable
+srvpkg auto-refresh status
+```
+
+At the next graphical login, SrvrOS checks the mirror once online and
+then every six hours after success. Failures retry after 15 seconds,
+doubling up to one hour. The session worker fetches only signed metadata.
+Publishing a new release makes it searchable after the next successful
+check. Users choose when to install or upgrade.
+
+Use `srvpkg auto-refresh check` for an immediate check while enabled or
+`srvpkg auto-refresh disable` to opt out. Consent is specific to the HTTPS
+origin, pinned root and CA choice. System trust updates run independently.
+
+Run `make vm-catalog` to configure a disposable profile, publish a second
+generation and start its desktop. The test exits the session and verifies
+that the new release is searchable and the installed package list is empty.
+
 ### Install Postcard with its exact dependency
 
 Postcard uses the active Hello bundle's greeting at launch. Its recipe pins

@@ -74,7 +74,7 @@ def system_iso(base, policy):
     return iso
 
 
-def disk_image(base, origin, system, background):
+def disk_image(base, origin, system, background, catalog):
     update = f"srvpkg update {origin} /fat/repo/root.json"
     if not system:
         update = f"if {update}; then exit 1; fi\n{update} /fat/repo/ca.pem"
@@ -113,7 +113,28 @@ echo repository-rollback-ok
     else:
         source = repo.OS / "build/srvros.exfat"
     image = ExfatFixture(source.read_bytes())
-    if background:
+    if catalog:
+        setup = PROFILE + f"""mkdir -p $XDG_CONFIG_HOME/srvros $XDG_DATA_HOME $XDG_CACHE_HOME $HOME/Documents || exit 1
+cp /fat/repo/profile.id $HOME/profile.id || exit 1
+cp /fat/repo/portable.json $XDG_CONFIG_HOME/srvros/portable.json || exit 1
+srvpkg update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1
+srvpkg auto-refresh enable || exit 1
+echo catalog-ready
+"""
+        verify = PROFILE + """srvpkg source || exit 1
+srvpkg search hello || exit 1
+srvpkg list || exit 1
+srvpkg auto-refresh disable || exit 1
+echo catalog-ok
+"""
+        image.add_directory_files("repo", {
+            "profile.id": b"srvros-profile-v1\n12345678-1234-4234-8234-123456789abc\n",
+            "portable.json": b'{"text_size":16,"clock_flags":3,"wallpaper":0,"theme_accent":0,"glass_level":1,"theme_style":0}',
+            "ca.pem": (base / "private/tls/ca.pem").read_bytes(),
+            "root.json": (base / "private/root.json").read_bytes(),
+            "first.sh": setup.encode(), "second.sh": verify.encode(),
+        })
+    elif background:
         image.add_directory_files("repo", {
             "disable.sh": b"service ca-refresh check-config\nservice disable ca-refresh\n",
         })
@@ -150,13 +171,31 @@ def scheduled_refresh(timestamp, original, send):
     print("PASS: supervised CA retry, activation, six-hour schedule and disable without a profile")
 
 
-def exercise(base, origin, system, automatic, background):
+def catalog_refresh(base, send):
+    from desktop_foundation_smoke import QMP
+
+    send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"Automatic catalog refresh enabled.")
+    repo.publish(base, [repo.hello(base, 2)])
+    qmp = QMP(base / "qmp.sock")
+    try:
+        send("run /fat/bin/deskd --profile=/fat/home/repo-test --apps-trace --scale=1",
+             b"deskd: catalog worker result=", b"catalog verified.", b"session: phase=empty",
+             desktop=qmp, timeout=90)
+    finally:
+        qmp.stream.close()
+        qmp.sock.close()
+    send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"1.0.0-2",
+         b"No installed profile packages.", b"catalog-ok")
+    print("PASS: profile login refreshed only the catalog and logout retired the worker")
+
+
+def exercise(base, origin, system, automatic, background, catalog):
     policy = None
     if automatic:
         repo.initialize_keys(base / "private/ca", repo.ROLES)
         repo.ca_publish(base, base / "private/tls/ca.pem")
         policy = repo.ca_config(base, origin)
-    disk = disk_image(base, origin, system, background)
+    disk = disk_image(base, origin, system, background, catalog)
     iso = system_iso(base, policy) if system else repo.OS / "build/srvros-x86_64.iso"
     trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
@@ -168,13 +207,15 @@ def exercise(base, origin, system, automatic, background):
            "-device", "virtio-rng-pci,rng=rng0,disable-legacy=on",
            "-netdev", "user,id=net0", "-device", "e1000,netdev=net0",
            "-serial", "stdio", "-display", "none", "-monitor", "none", "-no-reboot"]
+    if catalog:
+        cmd += ["-qmp", f"unix:{base}/qmp.sock,server=on,wait=off"]
     if background:
         # Withhold metadata before boot. Only the supervisor initiates traffic.
         timestamp = base / "public/trust/metadata/timestamp.json"
         original = timestamp.read_bytes()
         timestamp.unlink()
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as vm:
-        def send(command, *markers, timeout=240):
+        def send(command, *markers, timeout=240, desktop=None):
             if command:
                 vm.stdin.write(command.encode() + b"\n")
             output = bytearray()
@@ -189,6 +230,11 @@ def exercise(base, origin, system, automatic, background):
                     output.extend(data)
                     sys.stdout.buffer.write(data)
                     sys.stdout.flush()
+                    if desktop and b"catalog verified." in output and b"deskd: commit" in output:
+                        for key in ("f10", "end", "ret"):
+                            desktop.call("human-monitor-command", {"command-line": "sendkey " + key})
+                            time.sleep(.3)
+                        desktop = None
             for marker in markers:
                 if marker not in output:
                     raise RuntimeError(f"missing guest output {marker!r}")
@@ -197,6 +243,8 @@ def exercise(base, origin, system, automatic, background):
         try:
             send("")
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
+            if catalog:
+                return catalog_refresh(base, send)
             if background:
                 return scheduled_refresh(timestamp, original, send)
             send("run /fat/bin/sh /fat/repo/first.sh", b"repository-install-ok", b"example.hello\t1.0.0-1",
@@ -228,7 +276,10 @@ if __name__ == "__main__":
     parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
     parser.add_argument("--auto-ca", action="store_true", help="activate two signed CA generations")
     parser.add_argument("--background-ca", action="store_true", help="check supervised refresh without a profile")
+    parser.add_argument("--catalog", action="store_true", help="check automatic desktop catalog refresh")
     args = parser.parse_args()
+    if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
+        parser.error("--catalog uses a private CA and cannot be combined with system CA tests")
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
         repo.initialize(base)
@@ -237,4 +288,4 @@ if __name__ == "__main__":
         repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
         with mirror(base) as origin:
             automatic = args.auto_ca or args.background_ca
-            exercise(base, origin, args.system_ca or automatic, automatic, args.background_ca)
+            exercise(base, origin, args.system_ca or automatic, automatic, args.background_ca, args.catalog)
