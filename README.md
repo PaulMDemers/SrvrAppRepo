@@ -132,9 +132,27 @@ The client confirms that the new bundle authenticates that server. For a new
 image, rerun `ca-config` to advance its minimum generation.
 
 On provisioned images, `srvpkg update` automatically refreshes the shared
-CA record before a system-trusted app catalog. No background task is
-installed. Explicit private CA profiles keep their own trust. Only
-`srvpkg` consumes the shared update record in this version.
+CA record before a system-trusted app catalog. Explicit private CA profiles
+keep their own trust. Only `srvpkg` consumes the shared update record in
+this version.
+
+### Background scheduling
+
+New SrvrOS disks built with the update policy enable the `ca-refresh`
+service at boot. It checks system trust without a logged-in profile. A
+successful check starts a six-hour wait. Failed checks retry after 15
+seconds with exponential backoff up to one hour. The worker only consumes
+signed snapshots. Keep publishing fresh metadata before expiry.
+
+Use `service enable ca-refresh` on existing disks after provisioning the
+policy, `service ca-refresh tail 20` to check the log, and
+`service disable ca-refresh` to stop scheduled checks. Manual repository
+updates still check trust. Unconfigured images default to disabled.
+
+Run `make vm-background-ca` to boot a disposable policy and service disk.
+The test withholds the timestamp, restores it after the worker logs a
+retry, checks activation and the next interval, and disables the service.
+It runs without a profile or a foreground package command.
 
 ### Install Postcard with its exact dependency
 
