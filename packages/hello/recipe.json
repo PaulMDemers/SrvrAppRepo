@@ -1,0 +1,11 @@
+{
+  "id": "example.hello",
+  "name": "Hello",
+  "version": "1.0.0",
+  "revision": 1,
+  "platform": "x86_64-srvros",
+  "abi": "srvros-static-1",
+  "scope": "profile",
+  "requires": [],
+  "applications": [{"id": "example.hello", "path": "apps/Hello.app"}]
+}
