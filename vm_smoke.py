@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Exercise real guest networking, package verification and activation on a disposable disk."""
+import argparse
 from contextlib import contextmanager
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import io
 import os
 from pathlib import Path
 import select
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -41,11 +44,41 @@ def mirror(base):
             server.shutdown()
 
 
-def disk_image(base, origin):
+def system_iso(base):
+    """Append a throwaway root only to a private copy of the boot archive."""
+    build = repo.OS / "build"
+    archive = base / "initramfs.tar"
+    bundle = "./etc/ssl/certs/ca-certificates.crt"
+    with tarfile.open(build / "initramfs.tar") as src, tarfile.open(
+            archive, "w", format=tarfile.USTAR_FORMAT) as dst:
+        src.getmember(bundle)
+        for member in src:
+            data = src.extractfile(member) if member.isfile() else None
+            if member.name == bundle:
+                anchors = data.read() + (base / "private/tls/ca.pem").read_bytes()
+                member.size = len(anchors)
+                data = io.BytesIO(anchors)
+            dst.addfile(member, data)
+    iso = base / "guest.iso"
+    # This QEMU fixture boots the BIOS El Torito image only.
+    boot = build / "iso_root/boot"
+    subprocess.run(["xorriso", "-as", "mkisofs", "-R", "-o", iso,
+                    "-b", "boot/limine/limine-bios-cd.bin", "-no-emul-boot",
+                    "-boot-load-size", "4", "-boot-info-table", "-graft-points",
+                    f"boot/limine={boot}/limine", f"boot/srvros.elf={boot}/srvros.elf",
+                    f"boot/initramfs.tar={archive}"], check=True)
+    return iso
+
+
+def disk_image(base, origin, system):
+    update = f"srvpkg update {origin} /fat/repo/root.json"
+    if not system:
+        update = f"if {update}; then exit 1; fi\n{update} /fat/repo/ca.pem"
     first = PROFILE + f"""mkdir -p $XDG_CONFIG_HOME $XDG_DATA_HOME $XDG_CACHE_HOME || exit 1
 srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 if srvpkg update {origin} /fat/repo/root.json /fat/repo/other.pem; then exit 1; fi
-srvpkg update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1
+export SSL_CERT_FILE=/fat/repo/other.pem
+{update} || exit 1
 srvpkg source || exit 1
 srvpkg search Hello || exit 1
 srvpkg download example.hello /fat/repo/hello.srvpkg || exit 1
@@ -69,7 +102,7 @@ echo repository-rollback-ok
 """
     image = ExfatFixture((repo.OS / "build/srvros.exfat").read_bytes())
     image.add_directory_files("repo", {
-        "ca.pem": (base / "private/tls/ca.pem").read_bytes(),
+        **({} if system else {"ca.pem": (base / "private/tls/ca.pem").read_bytes()}),
         "other.pem": (base / "private/other/ca.pem").read_bytes(),
         "root.json": (base / "private/root.json").read_bytes(),
         "publisher.hex": (base / "private/publisher.hex").read_bytes(),
@@ -80,11 +113,13 @@ echo repository-rollback-ok
     return disk
 
 
-def exercise(base, origin):
-    disk = disk_image(base, origin)
+def exercise(base, origin, system):
+    disk = disk_image(base, origin, system)
+    iso = system_iso(base) if system else repo.OS / "build/srvros-x86_64.iso"
+    trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
     cmd = ["qemu-system-x86_64", *accel, "-M", "q35", "-m", "512M",
-           "-cdrom", str(repo.OS / "build/srvros-x86_64.iso"), "-boot", "d",
+           "-cdrom", str(iso), "-boot", "d",
            "-drive", f"if=none,id=disk,file={disk},format=raw",
            "-device", "ich9-ahci,id=ahci", "-device", "ide-hd,drive=disk,bus=ahci.0",
            "-object", "rng-random,id=rng0,filename=/dev/urandom",
@@ -115,7 +150,7 @@ def exercise(base, origin):
             send("")
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
             send("run /fat/bin/sh /fat/repo/first.sh", b"repository-install-ok", b"example.hello\t1.0.0-1",
-                 b"TLS handshake or certificate verification failed", b"CA file SHA-256:",
+                 b"TLS handshake or certificate verification failed", trust,
                  b"Downloaded example.hello", b"Bundle resource: Hello from SrvrOS!", b"Root SHA-256:",
                  b"Install example.hello 1.0.0-1", b"Installed example.postcard 1.0.0-1",
                  b"Postcard from example.hello: Hello from SrvrOS!", b"exact package dependency")
@@ -132,6 +167,9 @@ def exercise(base, origin):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
         repo.initialize(base)
@@ -139,4 +177,4 @@ if __name__ == "__main__":
         mirror_tls.initialize(base / "private/other")
         repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
         with mirror(base) as origin:
-            exercise(base, origin)
+            exercise(base, origin, args.system_ca)
