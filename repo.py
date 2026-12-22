@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+import mirror_tls
+
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from securesystemslib.signer import CryptoSigner
@@ -181,19 +183,32 @@ def main():
         command = commands.add_parser(name, help=f"pack {name} from the cross-build")
         command.add_argument("--revision", type=int, default=1)
     commands.add_parser("publish", help="add signed packages or refresh expiry").add_argument("archives", nargs="*", type=Path)
-    commands.add_parser("serve", help="serve the public tree on loopback").add_argument("--port", type=int, default=8080)
+    commands.add_parser("tls-init", help="generate a development certificate for localhost and QEMU")
+    serve = commands.add_parser("serve", help="serve the public tree on loopback")
+    serve.add_argument("--https", action="store_true", help="use the certificate created by tls-init")
+    serve.add_argument("--port", type=int)
     args = parser.parse_args()
     base = args.base.resolve()
     if args.command == "init":
         initialize(base)
+    elif args.command == "tls-init":
+        if not (base / "private/root.json").is_file():
+            parser.error("run init before tls-init")
+        mirror_tls.initialize(base / "private/tls")
     elif args.command in ("hello", "postcard"):
         build_app(base, args.command, args.revision)
     elif args.command == "publish":
         publish(base, [p.resolve() for p in args.archives])
     else:
         handler = partial(SimpleHTTPRequestHandler, directory=str(base / "public"))
-        with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as server:
-            print(f"Serving http://127.0.0.1:{server.server_port}", flush=True)
+        port = args.port if args.port is not None else (8443 if args.https else 8080)
+        with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
+            scheme = "http"
+            if args.https:
+                tls = mirror_tls.context(base / "private/tls")
+                server.socket = tls.wrap_socket(server.socket, server_side=True)
+                scheme = "https"
+            print(f"Serving {scheme}://127.0.0.1:{server.server_port}", flush=True)
             server.serve_forever()
 
 
