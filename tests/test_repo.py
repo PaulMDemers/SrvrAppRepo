@@ -120,11 +120,73 @@ class RepositoryTest(unittest.TestCase):
                 self.assertEqual(requests, [])
                 self.assertIn(self.origin, self.cli("source"))
 
-    def test_https_requires_explicit_origin_and_public_ca(self):
+    def test_system_ca_refresh_and_rotation(self):
         tls = self.base / "private/tls"
         mirror_tls.initialize(tls)
         url, requests = self.tls_mirror(tls)
-        self.cli("update", url, self.root, error="CA certificate")
+        system = self.base / "system.pem"
+        self.env["SSL_CERT_FILE"] = str(system)
+        public = (repo.OS / "initramfs/etc/ssl/certs/ca-certificates.crt").read_bytes()
+        ca = (tls / "ca.pem").read_bytes()
+        self.cli("update", url, self.root, error="system CA bundle")
+        system.write_bytes(public)
+        self.cli("update", url, self.root, error="TLS handshake")
+        self.assertEqual(requests, [])
+
+        system.write_bytes(public + ca)
+        self.cli("update", url, self.root)
+        self.assertIn("System CA bundle:", self.cli("source"))
+        active = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/active"
+        cached = active.read_bytes()
+        self.assertNotIn(b"BEGIN CERTIFICATE", cached)
+        self.assertTrue(cached.endswith(b"system-ca\n"))
+        self.cli("update", self.origin, self.root, error="downgrade")
+        self.trust()
+        self.cli("plan", "example.hello")
+        self.cli("download", "example.hello", self.base / "hello.srvpkg")
+        requests.clear()
+        system.write_bytes(public)
+        self.cli("update", error="TLS handshake")
+        self.cli("install", "--repo", "example.hello", error="TLS handshake")
+        for bad in [b"invalid", ca + b"\x00", ca + b"PRIVATE KEY", ca * 1500]:
+            system.write_bytes(bad)
+            self.cli("update", error="system CA bundle")
+        system.unlink()
+        self.cli("download", "example.hello", self.base / "failed", error="system CA bundle")
+        self.assertIn("example.hello", self.cli("search", "Hello"))
+        self.assertEqual(requests, [])
+        self.assertEqual(cached, active.read_bytes())
+        system.write_bytes(public + ca)
+        self.cli("update")
+        self.cli("install", "--repo", "example.hello")
+
+    def test_explicit_and_system_trust_stay_separate(self):
+        tls = self.base / "private/tls"
+        other = self.base / "private/other"
+        mirror_tls.initialize(tls)
+        mirror_tls.initialize(other)
+        url, requests = self.tls_mirror(tls)
+        self.env["SSL_CERT_FILE"] = str(tls / "ca.pem")
+        self.cli("update", url, self.root, other / "ca.pem", error="TLS handshake")
+        self.assertEqual(requests, [])
+        self.cli("update", url, self.root, tls / "ca.pem")
+        self.cli("update", url, self.root, error="--system-ca")
+        self.env["SSL_CERT_FILE"] = str(other / "ca.pem")
+        self.cli("update", url, self.root, "--system-ca", error="TLS handshake")
+        self.assertIn("CA file SHA-256:", self.cli("source"))
+        self.cli("update")
+        self.env["SSL_CERT_FILE"] = str(tls / "ca.pem")
+        self.cli("update", url, self.root, "--system-ca")
+        self.assertIn("System CA bundle:", self.cli("source"))
+        self.cli("update", url, self.root, tls / "ca.pem")
+        self.assertIn("CA file SHA-256:", self.cli("source"))
+
+    def test_https_requires_valid_origin_and_public_ca(self):
+        tls = self.base / "private/tls"
+        mirror_tls.initialize(tls)
+        url, requests = self.tls_mirror(tls)
+        self.env["SSL_CERT_FILE"] = str(self.base / "missing")
+        self.cli("update", url, self.root, error="system CA bundle")
         self.cli("update", url, self.root, tls / "server-key.pem", error="public PEM")
         self.cli("update", self.origin, self.root, tls / "ca.pem", error="only for HTTPS")
         for bad in (url + "/", url + "?query", url.replace("//", "//name@"),
