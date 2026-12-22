@@ -120,10 +120,14 @@ cp /fat/repo/portable.json $XDG_CONFIG_HOME/srvros/portable.json || exit 1
 srvpkg update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1
 srvpkg auto-refresh enable || exit 1
 """
-        if catalog == "updates":
+        if catalog in ("updates", "dependencies"):
             setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg install --repo example.hello || exit 1
 srvpkg auto-update enable example.hello || exit 1
+"""
+        if catalog == "dependencies":
+            setup += """srvpkg install --repo example.postcard || exit 1
+srvpkg auto-update enable example.postcard || exit 1
 """
         setup += "echo catalog-ready\n"
         verify = PROFILE + """srvpkg source || exit 1
@@ -134,6 +138,14 @@ srvpkg list || exit 1
             verify += """srvapp run example.hello -- --check || exit 1
 srvpkg rollback example.hello || exit 1
 srvpkg auto-update status example.hello || exit 1
+"""
+        if catalog == "dependencies":
+            verify += """srvapp run example.postcard -- --check || exit 1
+if srvpkg rollback example.hello; then exit 1; fi
+srvpkg rollback --group example.hello example.postcard || exit 1
+srvpkg auto-update status example.hello || exit 1
+srvpkg auto-update status example.postcard || exit 1
+srvpkg list || exit 1
 """
         verify += "srvpkg auto-refresh disable || exit 1\necho catalog-ok\n"
         image.add_directory_files("repo", {
@@ -185,7 +197,10 @@ def catalog_refresh(base, send, catalog):
     from desktop_foundation_smoke import QMP
 
     send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"Automatic catalog refresh enabled.")
-    repo.publish(base, [repo.hello(base, 2)])
+    packages = [repo.hello(base, 2)]
+    if catalog == "dependencies":
+        packages.append(repo.build_app(base, "postcard", 2, hello_revision=2))
+    repo.publish(base, packages)
     qmp = QMP(base / "qmp.sock")
     try:
         send("run /fat/bin/deskd --profile=/fat/home/repo-test --apps-trace --scale=1",
@@ -194,6 +209,14 @@ def catalog_refresh(base, send, catalog):
     finally:
         qmp.stream.close()
         qmp.sock.close()
+    if catalog == "dependencies":
+        send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
+             b"example.postcard\t1.0.0-2", b"Postcard from example.hello: Hello from SrvrOS!",
+             b"exact package dependency", b"example.hello\t1.0.0-1", b"example.postcard\t1.0.0-1",
+             b"Automatic updates for example.hello disabled.",
+             b"Automatic updates for example.postcard disabled.", b"catalog-ok")
+        print("PASS: desktop upgraded Hello and Postcard together and group rollback restored both")
+        return
     if catalog == "updates":
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
              b"Bundle resource: Hello from SrvrOS!", b"Activated example.hello 1.0.0-1",
@@ -296,6 +319,8 @@ if __name__ == "__main__":
     desktop.add_argument("--catalog", action="store_const", const="refresh", help="check desktop catalog refresh")
     desktop.add_argument("--app-updates", dest="catalog", action="store_const", const="updates",
                          help="check automatic app upgrades at desktop login")
+    desktop.add_argument("--dependency-updates", dest="catalog", action="store_const", const="dependencies",
+                         help="check coordinated exact dependency upgrades and rollback")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")

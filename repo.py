@@ -76,10 +76,14 @@ def package_tool(*args):
     return subprocess.check_output([sys.executable, OS / "tools/srvpkg.py", *args], cwd=OS)
 
 
-def build_app(base, name, revision):
+def build_app(base, name, revision, *, hello_revision=None):
     assets = HERE / "packages" / name
     recipe = json.loads((assets / "recipe.json").read_bytes())
     recipe["revision"] = revision
+    if hello_revision is not None:
+        if name != "postcard" or not 1 <= hello_revision <= 2147483647:
+            raise ValueError("expected a positive Hello revision for Postcard")
+        recipe["requires"][0]["revision"] = hello_revision
     if name == "hello":
         assets = OS / "examples/hello-bundle"
         executable = OS / "build/examples/hello-bundle/hello.elf"
@@ -251,6 +255,8 @@ def main():
     for name in ("hello", "postcard"):
         command = commands.add_parser(name, help=f"pack {name} from the cross-build")
         command.add_argument("--revision", type=int, default=1)
+        if name == "postcard":
+            command.add_argument("--hello-revision", type=int, help="pin the required Hello revision")
     commands.add_parser("publish", help="add signed packages or refresh expiry").add_argument("archives", nargs="*", type=Path)
     commands.add_parser("ca-init", help="generate independent development CA update roles")
     commands.add_parser("ca-publish", help="sign a complete CA snapshot").add_argument("bundle", type=Path)
@@ -274,7 +280,7 @@ def main():
             parser.error("run init before tls-init")
         mirror_tls.initialize(base / "private/tls")
     elif args.command in ("hello", "postcard"):
-        build_app(base, args.command, args.revision)
+        build_app(base, args.command, args.revision, hello_revision=getattr(args, "hello_revision", None))
     elif args.command == "publish":
         publish(base, [p.resolve() for p in args.archives])
     else:

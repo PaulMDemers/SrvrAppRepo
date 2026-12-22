@@ -196,9 +196,9 @@ refresh and update all enrolled apps immediately. Confirm the result with
 `srvpkg list`. Use `srvpkg auto-update disable example.hello` to opt out.
 
 The client requires a newer release, the same application ID and trusted
-publisher key, and satisfied exact dependencies. It leaves new package
-installation and dependency changes to the user. Each release activates
-independently. Rolling back suspends updates for that app until you opt
+publisher key, and satisfied exact dependencies. New packages require
+manual installation. Enrolled apps can move together when exact pins
+change. Rolling back suspends updates for that app until you opt
 in again. A plain `srvpkg auto-refresh check` only refreshes metadata.
 
 Run `make vm-app-updates` for a disposable desktop login that upgrades
@@ -223,6 +223,39 @@ verifies the required packages without activating them. Installation repeats
 verification and activates dependencies first. Each activation commits
 separately. A storage failure may leave completed dependencies installed.
 
+### Publish matching dependency upgrades
+
+Start with Hello and Postcard revision 1 installed in the same profile.
+Enable automatic updates for both in the guest.
+
+```sh
+srvpkg auto-refresh enable
+srvpkg auto-update enable example.hello
+srvpkg auto-update enable example.postcard
+```
+
+On the host, build Postcard with a new exact Hello requirement. Publish
+both archives in one catalog generation.
+
+```sh
+.venv/bin/python repo.py hello --revision 2
+.venv/bin/python repo.py postcard --revision 2 --hello-revision 2
+.venv/bin/python repo.py publish build/hello-1.0.0-2.srvpkg build/postcard-1.0.0-2.srvpkg
+```
+
+Wait for the next desktop check or run the following in the guest.
+
+```sh
+srvpkg auto-update check
+srvpkg list
+srvapp run example.postcard -- --check
+srvpkg rollback --group example.hello example.postcard
+```
+
+The updater activates the pair together. An incompatible third app or
+missing opt-in keeps the original pair active. Run `make vm-dependency-updates`
+to exercise the scheduled upgrade and group rollback in QEMU.
+
 ### Publish an upgrade
 
 In a second host terminal, make a higher packaging revision. For an existing
@@ -234,7 +267,8 @@ only packages verified by the development publisher public key.
 .venv/bin/python repo.py publish build/hello-1.0.0-2.srvpkg
 ```
 
-Postcard protects its exact dependency. If you installed it, run
+For a standalone Hello upgrade, Postcard protects its exact dependency.
+If you installed it and have no matching Postcard update, run
 `srvpkg remove example.postcard` before upgrading Hello. Refresh and
 switch releases in the same guest profile.
 
