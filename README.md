@@ -467,6 +467,34 @@ is inactive and two generations await cleanup. Shared, running, explicitly insta
 update-enrolled dependencies stay active. A failed maintenance pass leaves
 the restored app in place. Retry with `srvpkg auto-remove check`.
 
+### Keep a dependency or pause a package
+
+To keep Hello after removing Postcard, mark it manual while installed.
+
+```sh
+srvpkg mark manual example.hello
+srvpkg show example.hello
+```
+
+Use `srvpkg mark auto example.hello` while an active app pins that release
+to restore automatic removal eligibility. This is available for current
+installations without a retained rollback release. Marking a package
+does not start cleanup.
+
+To temporarily pause automatic changes while preserving enrollment, use
+
+```sh
+srvpkg hold example.hello
+srvpkg holds
+srvpkg auto-update plan example.hello
+srvpkg unhold example.hello
+```
+
+Holds are local to a profile and survive manual removal. They block
+automatic updates, new dependency installs and removal for the selected ID.
+Manual changes and launch recovery remain available. The `vm-auto-remove`
+test holds Hello while removing Postcard, then unholds it and runs cleanup.
+
 ### Remove unused dependencies automatically
 
 Run `make vm-auto-remove` to exercise this policy in a disposable desktop
