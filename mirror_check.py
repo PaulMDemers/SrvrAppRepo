@@ -23,9 +23,15 @@ def root_history(version):
     return [("root", f"{i}.root", Root, 4096) for i in range(1, version + 1)]
 
 
-def read_metadata(metadata, version=1):
+def index_roles(delegated):
+    if delegated:
+        return (*ROLES, ("extras", "extras", Targets, 65536))
+    return ROLES
+
+
+def read_metadata(metadata, version=1, delegated=False):
     documents = {}
-    for _, name, _, limit in (*root_history(version), *ROLES):
+    for _, name, _, limit in (*root_history(version), *index_roles(delegated)):
         path = metadata / (name + ".json")
         require(path.is_file() and not path.is_symlink() and path.stat().st_size <= limit,
                 f"missing, linked or oversized {name}.json")
@@ -38,7 +44,8 @@ def verified_targets(documents, pinned_root, catalog, now=None):
     now = now or datetime.now(timezone.utc)
     roles = {}
     roots = root_history(catalog.get("root_version", 1))
-    for role, name, kind, limit in (*roots, *ROLES):
+    delegated = "delegated" in catalog
+    for role, name, kind, limit in (*roots, *index_roles(delegated)):
         data = documents[name]
         require(len(data) <= limit, f"oversized {name}.json")
         if name == "1.root":
@@ -53,24 +60,51 @@ def verified_targets(documents, pinned_root, catalog, now=None):
                 require(roles["root"].roles["root"].keyids != document.signed.roles["root"].keyids,
                         "root key did not change")
             roles[role] = document.signed
-            roles["root"].verify_delegate(role, document.signed_bytes, document.signatures)
+            parent = roles["targets"] if role == "extras" else roles["root"]
+            if role == "extras":
+                require(parent.delegations and list(parent.delegations.roles or {}) == ["extras"]
+                        and len(document.signatures) == 1, "invalid extras authority")
+                # An external signer may use another TUF profile. Reject fields
+                # the native parser cannot represent before publishing a snapshot.
+                child = Targets(document.signed.version, expires=document.signed.expires,
+                                targets=document.signed.targets)
+                expected = Metadata(child, signatures=document.signatures)
+                require(expected.to_bytes(JSONSerializer(compact=True)) == data,
+                        "unsupported delegated metadata")
+            parent.verify_delegate(role, document.signed_bytes, document.signatures)
         except RepositoryError as exc:
             raise ValueError(f"invalid {role} metadata: {exc}") from exc
         if role != "root" or name == roots[-1][1]:
             require(not document.signed.is_expired(now), f"expired {role} metadata")
         expected = int(name.split(".")[0]) if role == "root" else catalog["version"]
         require(document.signed.version == expected, f"{role} version differs from publisher state")
-    require(set(roles["snapshot"].meta) == {"targets.json"}, "unexpected snapshot entries")
-    for role, link in (("snapshot", roles["timestamp"].snapshot_meta),
-                       ("targets", roles["snapshot"].meta["targets.json"])):
+    indexes = ["targets", "extras"] if delegated else ["targets"]
+    require(set(roles["snapshot"].meta) == {name + ".json" for name in indexes}, "unexpected snapshot entries")
+    links = [(name, roles["snapshot"].meta[name + ".json"]) for name in indexes]
+    for role, link in [("snapshot", roles["timestamp"].snapshot_meta), *links]:
         require(link.version == roles[role].version and link.length and set(link.hashes or {}) == {"sha256"},
                 f"invalid {role} metadata link")
         try:
             link.verify_length_and_hashes(documents[role])
         except RepositoryError as exc:
             raise ValueError(f"{role} metadata mismatch") from exc
-    targets = roles["targets"].targets
+    targets = dict(roles["targets"].targets)
     packages = catalog["packages"]
+    authority = roles["targets"].delegations
+    if delegated:
+        extras = roles["extras"].targets
+        expected = sorted(packages[key]["path"] for key in catalog["delegated"] if key in packages)
+        role = authority.roles["extras"]
+        require(not roles["extras"].delegations and role.paths == expected == sorted(extras)
+                and not targets.keys() & extras.keys() and role.threshold == 1 and role.terminating
+                and len(role.keyids) == 1 and set(role.keyids) == set(authority.keys)
+                and role.keyids[0] not in roles["root"].keys, "invalid extras delegation")
+        if "extras_public" in catalog:
+            require(authority.keys[role.keyids[0]].keyval["public"] == catalog["extras_public"],
+                    "extras authority differs from pinned signer")
+        targets.update(extras)
+    else:
+        require(authority is None, "unexpected delegation")
     require(1 <= len(targets) <= 128 and len(targets) == len(packages), "catalog package count mismatch")
     seen = set()
     for key, entry in packages.items():

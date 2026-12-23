@@ -14,6 +14,7 @@ import shutil
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -2146,6 +2147,18 @@ class RepositoryTest(unittest.TestCase):
         self.record.unlink()
         self.cli("download", "example.hello", self.base / "failed", error="Run srvpkg update")
 
+    def test_delegation_blocked_for_ca_channel(self):
+        url, requests = self.ca_channel()
+        self.cli("update", url, self.root)
+        saved = self.record.read_bytes()
+        state = self.base / "private/ca"
+        repo.generate_key(state, "extras")
+        for role, data in repo.sign_metadata(state, 2, {}, None, []):
+            (self.public / "trust/metadata" / f"{role}.json").write_bytes(data)
+        self.cli("update", error="snapshot")
+        self.assertNotIn("/trust/metadata/extras.json", requests)
+        self.assertEqual(self.record.read_bytes(), saved)
+
     def test_ca_bad_updates_preserve_prior_generation(self):
         url, requests = self.ca_channel()
         self.cli("update", url, self.root)
@@ -2791,6 +2804,156 @@ class RepositoryTest(unittest.TestCase):
         timestamp.write_bytes(valid)
         self.cli("rotate-root", "3")
         self.assertIn("Root version: 3", self.cli("source"))
+
+    def test_delegation_reference_client_and_install(self):
+        self.cli("update", self.origin, self.root)
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)], delegate=["example.hello"])
+        repo.check(self.base)
+        repo.export(self.base, self.base / "static")
+        child = self.metadata / "extras.json"
+        self.assertEqual(child.read_bytes(), (self.base / "static/metadata/extras.json").read_bytes())
+        cache = self.base / "tuf"
+        cache.mkdir()
+        client = Updater(str(cache), self.origin + "/metadata/", target_base_url=self.origin + "/",
+                         bootstrap=self.root.read_bytes())
+        client.refresh()
+        path = repo.read_catalog(self.base / "private")["packages"]["example.hello"]["path"]
+        info = client.get_targetinfo(path)
+        self.assertEqual(info.custom["id"], "example.hello")
+        client.download_target(info, str(self.base / "downloaded"))
+        self.assertEqual(self.first.read_bytes(), (self.base / "downloaded").read_bytes())
+        self.cli("update")
+        self.assertIn("Delegated role: extras", self.cli("source"))
+        self.cli("install", "--repo", "example.postcard", error="trusted publisher")
+        self.trust()
+        self.assertEqual(self.cli("plan", "example.postcard").splitlines(),
+                         ["Install example.hello 1.0.0-1", "Install example.postcard 1.0.0-1"])
+        self.cli("cache", "example.postcard")
+        child.unlink()
+        self.cli("update", error="Delegated metadata")
+        self.cli("install", "--offline", "example.postcard")
+        self.assertIn("example.hello", self.cli("list"))
+
+    def test_delegation_offline_signer_cli(self):
+        def command(directory, *args):
+            return subprocess.check_output([sys.executable, repo.HERE / "repo.py", "--base", directory, *args],
+                                           text=True, timeout=45)
+
+        command(self.base, "publish", repo.build_app(self.base, "postcard", 1))
+        preview = command(self.base, "publish", "--dry-run", "--delegate", "example.hello")
+        self.assertIn("Would publish generation 3", preview)
+        self.assertIn("example.hello 1.0.0-1 (extras)", preview)
+        signer = self.base / "signer"
+        command(signer, "extras-init", self.base / "private/publisher.pub")
+        command(signer, "sign-extras", "3", self.first)
+        command(self.base, "publish", "--delegate", "example.hello", "--extras-key", signer / "extras.pub",
+                "--extras-metadata", signer / "extras-3.json")
+        command(self.base, "check")
+        export = self.base / "exported"
+        command(self.base, "export", export)
+        self.assertEqual({p.name for p in export.iterdir()}, {"pool", "metadata"})
+        self.assertFalse(list(export.rglob("*.pem")))
+        self.public.rename(self.base / "original")
+        export.rename(self.public)
+        self.cli("update", self.origin, self.root)
+        self.assertIn("Delegated role: extras", self.cli("source"))
+        self.trust()
+        self.cli("install", "--repo", "example.postcard")
+        self.assertIn("example.hello", self.cli("list"))
+
+    def test_delegation_replaces_lost_signer(self):
+        signer = self.base / "signer"
+        replacement = self.base / "replacement"
+        for directory in (signer, replacement):
+            repo.extras_init(directory, self.base / "private/publisher.pub")
+        repo.publish(self.base, [], delegate=["example.hello"], extras_key=signer / "extras.pub",
+                     extras_metadata=repo.sign_extras(signer, 2, [self.first]))
+        self.cli("update", self.origin, self.root)
+        # The old signer is unavailable during the transition.
+        signer.rename(self.base / "retired")
+        approval = repo.sign_extras(replacement, 3, [self.first])
+        with self.assertRaises(ValueError):
+            repo.publish(self.base, [], rotate=True, extras_metadata=approval)
+        self.assertEqual(repo.read_catalog(self.base / "private")["version"], 2)
+        repo.publish(self.base, [], rotate=True, extras_key=replacement / "extras.pub", extras_metadata=approval)
+        self.cli("rotate-root", "2")
+        self.assertIn("Delegated role: extras", self.cli("source"))
+        newer = repo.hello(self.base, 2)
+        with self.assertRaises(ValueError):
+            repo.publish(self.base, [newer], extras_metadata=repo.sign_extras(self.base / "retired", 4, [newer]))
+        repo.check(self.base)
+        repo.publish(self.base, [newer], extras_metadata=repo.sign_extras(replacement, 4, [newer]))
+        self.cli("update")
+        self.assertIn("1.0.0-2", self.cli("search", "Hello"))
+
+    def test_delegation_rotation_and_refresh(self):
+        repo.publish(self.base, [], delegate=["example.hello"])
+        url, requests = self.installed_mirror()
+        self.assertIn("/metadata/extras.json", requests)
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello")
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-2", self.cli("list"))
+        repo.publish(self.base, [], rotate=True)
+        repo.check(self.base)
+        child = self.metadata / "extras.json"
+        valid = child.read_bytes()
+        child.write_bytes(b"{}")
+        self.cli("rotate-root", "2", error="snapshot")
+        self.cli("source", error="Retry rotate-root")
+        child.write_bytes(valid)
+        self.cli("rotate-root", "2")
+        self.assertIn("Root version: 2", self.cli("source"))
+        repo.publish(self.base, [], reclaim=["example.hello"])
+        self.cli("update")
+        self.assertIn("example.hello", self.cli("search", "Hello"))
+        self.assertFalse(repo.Metadata.from_bytes(child.read_bytes()).signed.targets)
+        self.assertIn(url, self.cli("source"))
+
+    def test_delegation_signed_scope_and_expiry(self):
+        self.cli("update", self.origin, self.root)
+        state = self.base / "private"
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)], delegate=["example.hello"])
+        top = repo.Metadata.from_bytes((self.metadata / "targets.json").read_bytes()).signed
+        child = repo.Metadata.from_bytes((self.metadata / "extras.json").read_bytes()).signed
+        paths = top.delegations.roles["extras"].paths
+
+        def refresh_invalid(signer="extras", message="delegated targets"):
+            # Re-sign all parent links so the delegated role is actually checked.
+            data = {"targets": repo.signed(top, state), "extras": repo.signed(child, state, signer)}
+            links = {k + ".json": repo.MetaFile.from_data(2, v, ["sha256"]) for k, v in data.items()}
+            data["snapshot"] = repo.signed(repo.Snapshot(2, expires=top.expires, meta=links), state)
+            link = repo.MetaFile.from_data(2, data["snapshot"], ["sha256"])
+            data["timestamp"] = repo.signed(repo.Timestamp(2, expires=top.expires, snapshot_meta=link), state)
+            for role, raw in data.items():
+                (self.metadata / f"{role}.json").write_bytes(raw)
+            self.cli("update", error=message)
+            self.assertIn("Packages: 1", self.cli("source"))
+            with self.assertRaises(ValueError):
+                repo.check(self.base)
+
+        refresh_invalid("targets")
+        original = paths[0]
+        paths[0] = "pool/*"
+        refresh_invalid()
+        paths[0] = original
+        item = next(iter(child.targets.values()))
+        item.custom["id"] = "example.postcard"
+        refresh_invalid()
+        item.custom["id"] = "example.hello"
+        child.expires = datetime.now(timezone.utc) - timedelta(days=1)
+        refresh_invalid()
+
+    def test_delegation_requires_snapshot_continuity(self):
+        repo.publish(self.base, [], delegate=["example.hello"])
+        self.cli("update", self.origin, self.root)
+        state = self.base / "private"
+        targets = repo.Metadata.from_bytes((self.metadata / "extras.json").read_bytes()).signed.targets
+        for role, data in repo.sign_metadata(state, 3, targets, None):
+            (self.metadata / (role + ".json")).write_bytes(data)
+        self.cli("update", error="removal of delegated")
+        self.assertIn("example.hello", self.cli("search", "Hello"))
 
     def test_reference_client(self):
         cache = self.base / "tuf"

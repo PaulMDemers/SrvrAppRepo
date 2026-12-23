@@ -431,6 +431,20 @@ class LiveTest(LiveFixture):
         self.client("rollback")
         self.assertNotIn("example.core", self.client("list"))
 
+    def test_delegation_blocked_for_live_system(self):
+        self.mirror()
+        self.client("update")
+        state = self.base / "private"
+        repo.generate_key(state, "extras")
+        entry = repo.read_catalog(state)["packages"]["example.system-hello"]
+        target = repo.TargetFile.from_dict(entry["info"], entry["path"])
+        documents = repo.sign_metadata(state, 2, {target.path: target}, None, ["example.system-hello"])
+        for role, data in documents:
+            (self.base / "public/metadata" / f"{role}.json").write_bytes(data)
+        self.assertIn("snapshot", self.client("update", ok=False))
+        self.assertIn("example.system-hello", self.client("search", "Hello"))
+        self.assertFalse(self.version.exists())
+
     def test_remote_system_policy_floor_and_scope(self):
         self.mirror()
         metadata = self.base / "public/metadata"
