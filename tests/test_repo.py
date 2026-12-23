@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import fcntl
 import hashlib
 import json
 import os
@@ -841,6 +842,136 @@ class RepositoryTest(unittest.TestCase):
         repo.package_tool("pack", folder / "recipe.json", folder / "payload", "-o", out,
                           "--sign-key", self.base / "private/publisher.pem")
         return out
+
+    def install_chain(self):
+        repo.publish(self.base, [self.fixture("left", [("hello", 1)]),
+                                 self.fixture("right", [("hello", 1)]),
+                                 self.fixture("both", [("left", 1), ("right", 1)])])
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        self.cli("install", "--repo", "example.both")
+        return Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+
+    def test_removal_consent_preview_and_order(self):
+        self.assertIn("disabled", self.cli("auto-remove", "status"))
+        store = self.install_chain()
+        self.cli("remove", "example.both")
+        expected = ["example.left", "example.right", "example.hello"]
+        self.assertEqual(self.cli("auto-remove", "plan").splitlines(),
+                         [f"Would remove unused dependency {name}." for name in expected])
+        self.cli("auto-remove", "check", error="disabled")
+        self.cli("auto-remove", "enable")
+        self.assertIn("enabled", self.cli("auto-remove", "status"))
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/auto-remove"
+        policy.write_bytes(b"enabled")
+        self.cli("auto-remove", "check", error="disabled")
+        self.cli("auto-remove", "enable")
+        self.cli("auto-remove", "disable")
+        self.cli("auto-remove", "check", error="disabled")
+        for name in expected:
+            self.assertIn(name, self.cli("list"))
+        self.cli("auto-remove", "enable")
+        self.assertEqual(self.cli("auto-remove", "check").splitlines(),
+                         [f"Removed unused dependency {name}." for name in expected])
+        self.assertIn("No installed", self.cli("list"))
+        self.assertIn("No unused", self.cli("auto-remove", "check"))
+        self.assertTrue((store / "example.left").exists())
+        self.cli("clean")
+        self.assertFalse((store / "example.left").exists())
+
+    def test_removal_keeps_explicit_installs_and_shared_pins(self):
+        self.install_chain()
+        self.cli("install", "--repo", "example.left")
+        self.cli("auto-remove", "enable")
+        result = self.cli("remove", "example.both")
+        self.assertIn("Removed unused dependency example.right.", result)
+        self.assertIn("example.left", self.cli("list"))
+        self.assertIn("example.hello", self.cli("list"))
+        self.assertIn("Removed unused dependency example.hello.", self.cli("remove", "example.left"))
+        self.cli("install", "--repo", "example.hello")
+        self.cli("install", "--repo", "example.right")
+        self.cli("remove", "example.right")
+        self.assertIn("example.hello", self.cli("list"))
+
+    def test_removal_requires_current_marks(self):
+        store = self.install_chain()
+        left = store / "example.left"
+        right = store / "example.right"
+        (left / ".dependency").unlink()
+        (right / ".dependency").write_bytes((store / "example.hello/.dependency").read_bytes())
+        self.cli("remove", "example.both")
+        self.cli("auto-remove", "enable")
+        self.assertIn("No unused", self.cli("auto-remove", "check"))
+
+    def test_removal_checks_whole_inventory_before_deactivating(self):
+        store = self.install_chain()
+        left = store / "example.left"
+        right = store / "example.right"
+        self.cli("remove", "example.both")
+        receipt = right / (right / "active").read_text().splitlines()[0] / ".srvpkg-receipt"
+        receipt.unlink()
+        self.cli("auto-remove", "enable")
+        self.cli("auto-remove", "check", error="storage")
+        self.assertTrue((left / "active").exists())
+
+    def test_removal_defers_to_repository_writer(self):
+        self.install_chain()
+        self.cli("auto-remove", "enable")
+        lock = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/lock"
+        with lock.open("r+b") as handle:
+            fcntl.lockf(handle, fcntl.LOCK_EX)
+            self.cli("remove", "example.both")
+            self.assertIn("example.left", self.cli("list"))
+        self.cli("auto-remove", "check")
+        self.assertIn("No installed", self.cli("list"))
+
+    def test_removal_defers_running_dependency_and_its_pins(self):
+        store = self.install_chain()
+        left = store / "example.left"
+        executable = left / (left / "active").read_text().splitlines()[0] / "sleep"
+        shutil.copy2("/bin/sleep", executable)
+        self.cli("auto-remove", "enable")
+        with subprocess.Popen([executable, "60"]) as process:
+            try:
+                self.cli("remove", "example.both")
+                self.assertIsNone(process.poll())
+                installed = self.cli("list")
+                self.assertIn("example.left", installed)
+                self.assertIn("example.hello", installed)
+                self.assertNotIn("example.right", installed)
+            finally:
+                process.terminate()
+        self.cli("auto-remove", "check")
+        self.assertIn("No installed", self.cli("list"))
+
+    def test_removal_after_automatic_update_waits_for_rollback_pin(self):
+        self.allow_missing()
+        self.cli("auto-remove", "enable")
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2),
+                                 self.fixture("reader", [])])
+        self.cli("auto-update", "check")
+        self.assertIn("example.reader", self.cli("list"))
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        self.cli("auto-update", "check")
+        self.assertIn("example.reader", self.cli("list"))
+        self.assertIn("No unused", self.cli("auto-remove", "plan"))
+        repo.publish(self.base, [repo.hello(self.base, 4)])
+        self.assertIn("Removed unused dependency example.reader.", self.cli("auto-update", "check"))
+        self.assertNotIn("example.reader", self.cli("list"))
+        self.assertIn("example.hello\t1.0.0-4", self.cli("list"))
+
+    def test_removal_protects_enrolled_dependency(self):
+        self.allow_missing()
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2),
+                                 self.fixture("reader", [])])
+        self.cli("auto-update", "check")
+        self.cli("auto-update", "enable", "example.reader")
+        self.cli("auto-remove", "enable")
+        self.cli("remove", "example.hello")
+        self.assertIn("example.reader", self.cli("list"))
+        self.cli("auto-update", "disable", "example.reader")
+        self.cli("auto-remove", "check")
+        self.assertIn("No installed", self.cli("list"))
 
     def test_postcard_plan_and_active_dependency(self):
         repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])

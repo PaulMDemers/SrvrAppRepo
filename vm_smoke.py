@@ -129,13 +129,15 @@ srvpkg auto-update enable example.hello || exit 1
             setup += """srvpkg install --repo example.postcard || exit 1
 srvpkg auto-update enable example.postcard || exit 1
 """
-        if catalog == "missing":
+        if catalog in ("missing", "remove"):
             setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg install --repo example.postcard || exit 1
 srvapp run example.postcard -- --check || exit 1
 srvpkg list || exit 1
 srvpkg auto-update enable example.postcard --install-missing || exit 1
 """
+        if catalog == "remove":
+            setup += "srvpkg auto-remove enable || exit 1\n"
         setup += "echo catalog-ready\n"
         verify = PROFILE + """srvpkg source || exit 1
 srvpkg search hello || exit 1
@@ -154,14 +156,20 @@ srvpkg auto-update status example.hello || exit 1
 srvpkg auto-update status example.postcard || exit 1
 srvpkg list || exit 1
 """
-        if catalog == "missing":
+        if catalog in ("missing", "remove"):
             verify += """srvapp run example.postcard -- --check || exit 1
 srvpkg auto-update status example.hello || exit 1
 if srvpkg remove example.hello; then exit 1; fi
 srvpkg rollback example.postcard || exit 1
 srvapp run example.postcard -- --check || exit 1
-srvpkg remove example.hello || exit 1
 """
+            if catalog == "remove":
+                verify += """srvpkg auto-remove check || exit 1
+srvpkg remove example.postcard || exit 1
+srvpkg list || exit 1
+"""
+            else:
+                verify += "srvpkg remove example.hello || exit 1\n"
         verify += "srvpkg auto-refresh disable || exit 1\necho catalog-ok\n"
         image.add_directory_files("repo", {
             "publisher.hex": (base / "private/publisher.hex").read_bytes(),
@@ -212,10 +220,10 @@ def catalog_refresh(base, send, catalog):
     from desktop_foundation_smoke import QMP
 
     initial = send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"Automatic catalog refresh enabled.")
-    if catalog == "missing" and (b"example.hello\t" in initial or b"Postcard from bundle:" not in initial):
+    if catalog in ("missing", "remove") and (b"example.hello\t" in initial or b"Postcard from bundle:" not in initial):
         raise RuntimeError("expected standalone Postcard without Hello")
     packages = [repo.hello(base, 2)]
-    if catalog in ("dependencies", "missing"):
+    if catalog in ("dependencies", "missing", "remove"):
         packages.append(repo.build_app(base, "postcard", 2, hello_revision=2))
     repo.publish(base, packages)
     qmp = QMP(base / "qmp.sock")
@@ -226,12 +234,17 @@ def catalog_refresh(base, send, catalog):
     finally:
         qmp.stream.close()
         qmp.sock.close()
-    if catalog == "missing":
+    if catalog in ("missing", "remove"):
+        outcome = ((b"No unused dependencies.", b"Removed unused dependency example.hello.",
+                    b"No installed profile packages.") if catalog == "remove" else (b"Removed example.hello",))
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
              b"example.postcard\t1.0.0-2", b"Postcard from example.hello: Hello from SrvrOS!",
              b"Automatic updates for example.hello disabled.", b"exact package dependency",
              b"Activated example.postcard 1.0.0-1", b"Postcard from bundle: Greetings from Postcard!",
-             b"Removed example.hello", b"catalog-ok")
+             *outcome, b"catalog-ok")
+        if catalog == "remove":
+            print("PASS: rollback protected Hello until the last dependent was removed")
+            return
         print("PASS: desktop installed missing Hello with Postcard and rollback restored standalone mode")
         return
     if catalog == "dependencies":
@@ -348,6 +361,8 @@ if __name__ == "__main__":
                          help="check coordinated exact dependency upgrades and rollback")
     desktop.add_argument("--missing-dependencies", dest="catalog", action="store_const", const="missing",
                          help="install a new dependency during a desktop upgrade")
+    desktop.add_argument("--auto-remove", dest="catalog", action="store_const", const="remove",
+                         help="protect a rollback dependency and remove it with the last dependent")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
@@ -356,7 +371,7 @@ if __name__ == "__main__":
         repo.initialize(base)
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
-        if args.catalog == "missing":
+        if args.catalog in ("missing", "remove"):
             repo.publish(base, [repo.build_app(base, "postcard", 1, standalone=True)])
         else:
             repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
