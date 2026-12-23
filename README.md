@@ -198,8 +198,9 @@ refresh and update all enrolled apps immediately. Confirm the result with
 The client requires a newer release, the same application ID and trusted
 publisher key, and satisfied exact dependencies. Installing missing
 packages requires a separate opt-in. Enrolled apps can move together when exact pins
-change. Rolling back suspends updates for that app until you opt
-in again. A plain `srvpkg auto-refresh check` only refreshes metadata.
+change. A manual rollback requires re-enrollment. Automatic recovery
+waits for a newer release. A plain `srvpkg auto-refresh check` only
+refreshes metadata.
 
 Run `make vm-app-updates` for a disposable desktop login that upgrades
 Hello automatically, launches it, rolls back and checks the opt-in state.
@@ -223,7 +224,7 @@ launching by application ID. A failed bundle validation or a loader rejection
 can trigger recovery. Coordinated dependency upgrades require the
 `--coordinated` option. A recovered launch reports failure so you can
 decide when to retry. Check `srvpkg list` and `srvpkg auto-update status
-example.hello` before re-enrolling Hello once a fixed version is available.
+example.hello` to see the restored version and which release was rejected.
 Use `srvpkg auto-rollback disable` to opt out.
 
 ### Recover from a crash after launch
@@ -239,13 +240,35 @@ srvpkg auto-rollback status
 The desktop and `srvapp run` by ID can recover from SIGABRT, SIGSEGV, SIGILL
 and SIGFPE. An ordinary error exit or a forced stop leaves the app in place.
 A crash in an older process cannot undo a newer upgrade. Recovery suspends
-updates for the restored app until you explicitly re-enroll it. Use
+updates for the restored app until a newer release is available. Use
 `srvpkg auto-rollback enable` to return to launch-only recovery.
 
 Run `make vm-crash-rollback` to publish a test-only Hello update in a
 disposable mirror. The guest checks that a normal exit of 134 keeps the
 upgrade, then that SIGABRT restores the original Hello. It launches the
 restored release and checks that no failed generation remains to clean.
+
+### Resume with a newer release
+
+Run `make vm-auto-resume` to upgrade Hello from revision 1 to a signed
+revision 2 that crashes. The guest restores revision 1, cleans up and
+checks the same catalog again. Revision 2 stays blocked. The mirror then
+publishes revision 3. The next check upgrades Hello and launches the
+working release without a second enrollment.
+
+To inspect a recovered app or run the next check immediately, use
+
+```sh
+srvpkg auto-update status example.hello
+srvpkg auto-update check
+srvpkg list
+```
+
+The updater requires a higher version or a higher revision of the same
+version. It keeps the original source, publisher and dependency permissions.
+Use `srvpkg auto-update disable example.hello` to stop automatic resumption.
+Explicitly enabling updates again allows another attempt at the rejected
+release.
 
 ### Recover a coordinated dependency update
 
@@ -265,7 +288,7 @@ srvpkg auto-rollback status
 Each enable command replaces the previous settings. A changed transaction
 member or an incompatible pin prevents automatic group rollback. A
 successful restore suspends automatic updates for the restored packages.
-Check `srvpkg list` and re-enroll each package when fixes are available.
+Each waits for a newer release, and exact pins still have to match.
 
 ### Install Postcard with its exact dependency
 
