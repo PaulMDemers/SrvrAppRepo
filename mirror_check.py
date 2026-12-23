@@ -64,6 +64,13 @@ def verified_targets(documents, pinned_root, catalog, now=None):
             if role == "extras":
                 require(parent.delegations and list(parent.delegations.roles or {}) == ["extras"]
                         and len(document.signatures) == 1, "invalid extras authority")
+                # An external signer may use another TUF profile. Reject fields
+                # the native parser cannot represent before publishing a snapshot.
+                child = Targets(document.signed.version, expires=document.signed.expires,
+                                targets=document.signed.targets)
+                expected = Metadata(child, signatures=document.signatures)
+                require(expected.to_bytes(JSONSerializer(compact=True)) == data,
+                        "unsupported delegated metadata")
             parent.verify_delegate(role, document.signed_bytes, document.signatures)
         except RepositoryError as exc:
             raise ValueError(f"invalid {role} metadata: {exc}") from exc
@@ -92,6 +99,9 @@ def verified_targets(documents, pinned_root, catalog, now=None):
                 and not targets.keys() & extras.keys() and role.threshold == 1 and role.terminating
                 and len(role.keyids) == 1 and set(role.keyids) == set(authority.keys)
                 and role.keyids[0] not in roles["root"].keys, "invalid extras delegation")
+        if "extras_public" in catalog:
+            require(authority.keys[role.keyids[0]].keyval["public"] == catalog["extras_public"],
+                    "extras authority differs from pinned signer")
         targets.update(extras)
     else:
         require(authority is None, "unexpected delegation")

@@ -97,7 +97,72 @@ verifies package publisher signatures. System packages and CA bundles
 use their existing independent policies.
 
 Run `make vm-delegations` to install Postcard with delegated Hello over
-HTTPS, test the offline cache, rotate the root, update Hello and roll back.
+HTTPS, test the offline cache, replace the separate signer during a root
+rotation, update Hello and roll back.
+
+### Sign the delegated index separately
+
+To keep the extras key off the mirror host, choose this workflow on the
+first delegated publication. Both hosts need this checkout, the Python
+environment and SrvrOS package tools. Use a separate signer directory.
+The example assumes the mirror has already published generation 1 with
+Hello and Postcard. Preview the change to confirm the next generation.
+
+```sh
+.venv/bin/python repo.py publish --dry-run --delegate example.hello
+```
+
+Transfer the trusted public `build/private/publisher.pub` and the exact
+Hello archive to the signer. Verify the public key independently. On the
+signer run the first command once, then sign the complete set of packages
+assigned to extras for generation 2.
+
+```sh
+.venv/bin/python repo.py --base approval extras-init publisher.pub
+.venv/bin/python repo.py --base approval sign-extras 2 hello-1.0.0-1.srvpkg
+```
+
+Keep `approval/private/` on the signer. Return only `approval/extras.pub`
+and `approval/extras-2.json` to the mirror operator. Confirm the public
+key fingerprint with the signer before pinning it on the mirror.
+
+```sh
+.venv/bin/python repo.py publish --delegate example.hello \
+    --extras-key extras.pub --extras-metadata extras-2.json
+.venv/bin/python repo.py check
+```
+
+Each subsequent publication, including expiry refresh and `rotate-root`,
+requires `--extras-metadata` for the next generation. Sign every delegated
+archive again, including unchanged releases. Supply no archives to
+`sign-extras` for an empty role. Keep the numbered approvals on the signer.
+A second signing attempt cannot overwrite an existing output. The mirror
+rejects missing, stale, mismatched or unauthorized approvals before
+reserving a generation. A root rotation preserves the pinned extras key
+unless you explicitly supply a new `--extras-key` and matching approval.
+
+#### Replace a lost extras key
+
+This procedure assumes the top-level keys and package publisher are
+still trusted. Pause publishing, preserve the current mirror and run
+`repo.py check`. Provision a replacement signer with the original trusted
+package publisher public key. Verify its new public fingerprint through a
+separate channel. Have it sign the current delegated set for the next
+catalog generation. For example, if the mirror is at generation 3, run
+
+```sh
+.venv/bin/python repo.py rotate-root --extras-key replacement.pub \
+    --extras-metadata extras-4.json
+.venv/bin/python repo.py check
+```
+
+Distribute the new root version and fingerprint as described under
+[Rotate catalog signing keys](#rotate-catalog-signing-keys). Verify the
+transition on a test profile with `srvpkg rotate-root VERSION`, then
+check `srvpkg source` and the package list. Resume publishing with only
+the replacement signer. Existing clients can retain their old catalog
+until they refresh. If the top-level trust anchor is lost, this procedure
+cannot restore it.
 
 ### Withdraw an application
 
@@ -1071,5 +1136,5 @@ that choice with the catalog and refuses subsequent HTTP downgrades. For older l
 resolves exact pins and bounded ranges within a limit of 16 downloads and 64 MiB of
 expanded archives. One terminating `extras` delegation is supported for
 profile packages. Nested delegations and wildcard paths are unsupported.
-The development publisher keeps all roles on one host. Separate key custody,
+The development publisher keeps the top-level roles on one host. Separate key custody,
 trusted time and an operational key recovery procedure are prerequisites for public operation.

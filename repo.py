@@ -21,8 +21,8 @@ import mirror_check
 import mirror_tls
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from securesystemslib.signer import CryptoSigner
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from securesystemslib.signer import CryptoSigner, SSlibKey
 from tuf.api.metadata import DelegatedRole, Delegations, Metadata, MetaFile, Root, Snapshot, TargetFile, Targets, Timestamp
 from tuf.api.serialization.json import JSONSerializer
 
@@ -201,7 +201,57 @@ def import_package(state, pool, filename, scope="profile"):
     return target
 
 
-def sign_metadata(state, version, targets, now, delegated=None):
+def read_public_key(path):
+    key = serialization.load_pem_public_key(path.read_bytes())
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("expected an Ed25519 public key")
+    return key
+
+
+def extras_init(base, publisher):
+    """Provision a separate signer with the package publisher's public key."""
+    trusted = read_public_key(publisher)
+    state = base / "private"
+    state.mkdir(mode=0o700, parents=True)
+    key = generate_key(state, "extras")
+    (state / "publisher.pub").write_bytes(trusted.public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    public = base / "extras.pub"
+    with public.open("xb") as stream:
+        stream.write(key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    print(public, "SHA256", hashlib.sha256(public.read_bytes()).hexdigest())
+
+
+def sign_extras(base, version, archives):
+    """Approve exact signed packages, without loading any mirror signing key."""
+    if not 1 <= version <= 2147483647 or len(archives) > 128:
+        raise ValueError("invalid extras version or package count")
+    state = base / "private"
+    if (state / "root.json").exists():
+        raise ValueError("use a dedicated extras signer directory")
+    targets = {}
+    seen = set()
+    with tempfile.TemporaryDirectory(dir=state) as work:
+        for path in archives:
+            item = import_package(state, Path(work), path)
+            name = item.custom["id"]
+            if name in seen:
+                raise ValueError(f"duplicate delegated package {name}")
+            seen.add(name)
+            targets[item.path] = item
+    expiry = datetime.now(timezone.utc) + timedelta(days=30)
+    data = signed(Targets(version, expires=expiry, targets=targets), state, "extras")
+    if len(data) > 65536:
+        raise ValueError("delegated catalog exceeds 64 KiB")
+    output = base / f"extras-{version}.json"
+    with output.open("xb") as stream:
+        stream.write(data)
+    print(f"Signed {len(targets)} package(s) in {output}")
+    return output
+
+
+def sign_metadata(state, version, targets, now, delegated=None, external=None):
     now = now or datetime.now(timezone.utc)
     root = (state / "root.json").read_bytes()
     pinned = Metadata.from_bytes(root).signed
@@ -211,12 +261,13 @@ def sign_metadata(state, version, targets, now, delegated=None):
     indexes = {}
     delegations = None
     if delegated is not None:
-        key = role_signer(state, "extras").public_key
+        key = external[0] if external else role_signer(state, "extras").public_key
         child = {path: item for path, item in targets.items() if item.custom["id"] in delegated}
         targets = {path: item for path, item in targets.items() if path not in child}
         role = DelegatedRole("extras", [key.keyid], 1, True, paths=sorted(child))
         delegations = Delegations({key.keyid: key}, {"extras": role})
-        indexes["extras"] = signed(Targets(version, expires=expiry, targets=child), state, "extras")
+        indexes["extras"] = external[1] if external else signed(
+            Targets(version, expires=expiry, targets=child), state, "extras")
     indexes["targets"] = signed(Targets(version, expires=expiry, targets=targets, delegations=delegations), state)
     if any(len(data) > 65536 for data in indexes.values()):
         raise ValueError("catalog exceeds the native 64 KiB limit per index")
@@ -316,6 +367,10 @@ def read_catalog(state):
     retired = catalog.get("withdrawn", {})
     if not isinstance(retired, dict) or retired.keys() & catalog["packages"].keys():
         raise ValueError("inconsistent withdrawal records")
+    if "extras_public" in catalog and ("delegated" not in catalog or
+            not isinstance(catalog["extras_public"], str) or
+            not re.fullmatch(r"[0-9a-f]{64}", catalog["extras_public"])):
+        raise ValueError("invalid pinned extras key")
     if "delegated" in catalog:
         ids = catalog["delegated"]
         if (catalog.get("scope", "profile") != "profile" or not isinstance(ids, list)
@@ -407,7 +462,7 @@ def export(base, destination):
 
 
 def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(), rotate=False,
-            delegate=(), reclaim=()):
+            delegate=(), reclaim=(), extras_key=None, extras_metadata=None):
     state, public = base / "private", base / "public"
     pool, metadata = public / "pool", public / "metadata"
     with (state / "publish.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=state) as work:
@@ -463,6 +518,18 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
                    for entry in packages.values()}
         if len(targets) != len(packages):
             raise ValueError("inconsistent package identities in publisher state")
+        if extras_key is not None:
+            if "delegated" not in catalog or not (first_delegation or rotate):
+                raise ValueError("pin the extras key on first delegation or during root rotation")
+            catalog["extras_public"] = read_public_key(extras_key).public_bytes_raw().hex()
+        if extras_metadata is not None and ("extras_public" not in catalog or dry_run):
+            raise ValueError("signed extras require a pinned key and a real publication")
+        external = None
+        if "extras_public" in catalog and not dry_run:
+            if extras_metadata is None or not extras_metadata.is_file() or extras_metadata.stat().st_size > 65536:
+                raise ValueError(f"supply signed extras metadata for generation {version}")
+            public_key = Ed25519PublicKey.from_public_bytes(bytes.fromhex(catalog["extras_public"]))
+            external = SSlibKey.from_crypto(public_key), extras_metadata.read_bytes()
         check_packages(state, pool, targets, staged, strict or dry_run, scope=scope)
         if dry_run:
             for key in withdraw:
@@ -483,9 +550,10 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
             catalog["root_version"] = current
         history = [(f"{v}.root", (role_directory(state, v) / "root.json").read_bytes())
                    for v in range(1, current)]
-        if "delegated" in catalog and (rotate or first_delegation) and not (keys / "extras.pem").exists():
-            generate_key(keys, "extras")
-        documents = [*history, *sign_metadata(keys, version, targets, now, catalog.get("delegated"))]
+        if not external and "delegated" in catalog and (rotate or first_delegation):
+            if not (keys / "extras.pem").exists():
+                generate_key(keys, "extras")
+        documents = [*history, *sign_metadata(keys, version, targets, now, catalog.get("delegated"), external)]
         catalog["version"] = version
         if strict or current > 1:
             mirror_check.verified_targets(dict(documents), (state / "root.json").read_bytes(), catalog)
@@ -515,7 +583,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=HERE / "build")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("rotate-root", help="replace all four app metadata keys and publish a signed transition")
+    rotation = commands.add_parser("rotate-root", help="replace all four app metadata keys and publish a signed transition")
     commands.add_parser("init", help="generate local development keys once").add_argument(
         "--system", action="store_true", help="create a separate system-only publisher")
     for name in ("hello", "postcard"):
@@ -530,6 +598,14 @@ def main():
     commands.add_parser("export", help="copy verified application mirror to a new directory").add_argument(
         "destination", type=Path)
     publication = commands.add_parser("publish", help="add signed packages or refresh expiry")
+    signer = commands.add_parser("extras-init", help="create a separate delegated signer")
+    signer.add_argument("publisher", type=Path, help="trusted package publisher public PEM")
+    approval = commands.add_parser("sign-extras", help="sign a complete delegated generation")
+    approval.add_argument("generation", type=int)
+    approval.add_argument("archives", nargs="*", type=Path)
+    for command in (publication, rotation):
+        command.add_argument("--extras-key", type=Path, help="pin the delegated signer's public PEM")
+        command.add_argument("--extras-metadata", type=Path, help="signed extras index for the new generation")
     publication.add_argument("--strict", action="store_true", help="verify all packages and fresh install plans")
     publication.add_argument("--dry-run", action="store_true", help="preview a strict catalog without publishing")
     publication.add_argument("--delegate", action="append", default=[], metavar="ID",
@@ -551,8 +627,12 @@ def main():
     base = args.base.resolve()
     if args.command == "init":
         initialize(base, args.system)
+    elif args.command == "extras-init":
+        extras_init(base, args.publisher)
+    elif args.command == "sign-extras":
+        sign_extras(base, args.generation, args.archives)
     elif args.command == "rotate-root":
-        publish(base, [], rotate=True)
+        publish(base, [], rotate=True, extras_key=args.extras_key, extras_metadata=args.extras_metadata)
     elif args.command == "ca-init":
         initialize_keys(base / "private/ca", ROLES)
     elif args.command == "ca-publish":
@@ -570,7 +650,8 @@ def main():
                   hello_before=getattr(args, "hello_before", None), standalone=getattr(args, "standalone", False))
     elif args.command == "publish":
         publish(base, [p.resolve() for p in args.archives], strict=args.strict, dry_run=args.dry_run,
-                withdraw=args.withdraw, delegate=args.delegate, reclaim=args.reclaim)
+                withdraw=args.withdraw, delegate=args.delegate, reclaim=args.reclaim,
+                extras_key=args.extras_key, extras_metadata=args.extras_metadata)
     elif args.command == "export":
         export(base, args.destination)
     elif args.command == "check":

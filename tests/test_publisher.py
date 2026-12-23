@@ -120,6 +120,50 @@ class PublisherTest(unittest.TestCase):
         self.assertEqual([t.custom["id"] for t in targets.values()], ["example.postcard"])
         repo.check(self.base)
 
+    def test_offline_extras_signer(self):
+        signer = self.base / "offline"
+        repo.extras_init(signer, self.state / "publisher.pub")
+        key = signer / "extras.pub"
+        first = repo.sign_extras(signer, 1, [self.first])
+        with self.assertRaises(FileExistsError):
+            repo.sign_extras(signer, 1, [self.first])
+        self.assertFalse((signer / "private/root.pem").exists())
+        self.assertFalse((signer / "private/publisher.pem").exists())
+        repo.publish(self.base, [self.first], delegate=["example.hello"], extras_key=key, extras_metadata=first)
+        repo.check(self.base)
+        child = self.public / "metadata/extras.json"
+        self.assertEqual(first.read_bytes(), child.read_bytes())
+        self.assertFalse((self.state / "extras.pem").exists())
+        second = repo.hello(self.base, 2)
+        approved = repo.sign_extras(signer, 2, [second])
+        before = self.snapshot()
+        for options in ({}, {"extras_metadata": first}, {"extras_metadata": approved},
+                        {"extras_key": key, "extras_metadata": approved}):
+            with self.assertRaises(ValueError):
+                repo.publish(self.base, [], **options)
+            self.assertEqual(before, self.snapshot())
+        repo.publish(self.base, [second], extras_metadata=approved)
+        repo.check(self.base)
+        approval = repo.sign_extras(signer, 3, [second])
+        repo.publish(self.base, [], rotate=True, extras_metadata=approval)
+        self.assertFalse((self.state / "roles-2/extras.pem").exists())
+        repo.check(self.base)
+
+    def test_offline_extras_authority_and_scope(self):
+        signer = self.base / "offline"
+        other = self.base / "other"
+        for path in (signer, other):
+            repo.extras_init(path, self.state / "publisher.pub")
+        unsigned = repo.sign_extras(other, 1, [self.first])
+        with self.assertRaises(ValueError):
+            repo.publish(self.base, [self.first], delegate=["example.hello"],
+                         extras_key=signer / "extras.pub", extras_metadata=unsigned)
+        self.assertEqual(repo.read_catalog(self.state)["version"], 0)
+        self.assertFalse(self.public.exists())
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            repo.sign_extras(signer, 1, [self.first, self.first])
+        self.assertFalse((signer / "extras-1.json").exists())
+
     def test_delegation_missing_key_and_system_scope(self):
         repo.publish(self.base, [self.first], delegate=["example.hello"])
         (self.state / "extras.pem").unlink()
