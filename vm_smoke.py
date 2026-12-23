@@ -21,6 +21,9 @@ import mirror_tls
 sys.path.insert(0, str(repo.OS / "tools"))
 from exfat_test_image import ExfatFixture
 
+DEPENDENCY_RECOVERY = ("new-dependency", "rollback-remove")
+STANDALONE_UPDATES = ("missing", "remove", "clean", *DEPENDENCY_RECOVERY)
+
 PROFILE = """export PATH=/fat/bin:/bin
 export HOME=/fat/home/repo-test
 export SRVROS_DESKTOP_HOME=$HOME
@@ -135,18 +138,18 @@ srvpkg auto-update enable example.hello || exit 1
             setup += """srvpkg install --repo example.postcard || exit 1
 srvpkg auto-update enable example.postcard || exit 1
 """
-        if catalog in ("missing", "remove", "clean", "new-dependency"):
+        if catalog in STANDALONE_UPDATES:
             setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg install --repo example.postcard || exit 1
 srvapp run example.postcard -- --check || exit 1
 srvpkg list || exit 1
 srvpkg auto-update enable example.postcard --install-missing || exit 1
 """
-        if catalog == "new-dependency":
+        if catalog in DEPENDENCY_RECOVERY:
             setup += """srvpkg auto-rollback enable --coordinated --on-crash || exit 1
 srvpkg auto-clean enable || exit 1
 """
-        if catalog in ("remove", "clean", "new-dependency"):
+        if catalog in ("remove", "clean", "rollback-remove"):
             setup += "srvpkg auto-remove enable || exit 1\n"
         if catalog == "clean":
             # Simulate a stage abandoned before its active marker was published.
@@ -190,12 +193,17 @@ srvpkg auto-update status example.postcard || exit 1
 srvapp run example.postcard -- --check || exit 1
 srvpkg auto-clean check || exit 1
 """
-        if catalog == "new-dependency":
+        if catalog in DEPENDENCY_RECOVERY:
             verify += """if srvapp run example.postcard; then exit 1; fi
+echo after-recovery
 srvpkg list || exit 1
 srvpkg auto-update status example.postcard || exit 1
-srvpkg auto-remove check || exit 1
-srvapp run example.postcard -- --check || exit 1
+"""
+            if catalog == "rollback-remove":
+                verify += "srvpkg auto-remove plan || exit 1\n"
+            else:
+                verify += "srvpkg auto-remove enable || exit 1\nsrvpkg auto-remove check || exit 1\n"
+            verify += """srvapp run example.postcard -- --check || exit 1
 srvpkg auto-clean check || exit 1
 """
         if catalog == "dependencies":
@@ -272,7 +280,7 @@ def catalog_refresh(base, send, catalog):
     from desktop_foundation_smoke import QMP
 
     initial = send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"Automatic catalog refresh enabled.")
-    if catalog in ("missing", "remove", "clean", "new-dependency") and (b"example.hello\t" in initial or b"Postcard from bundle:" not in initial):
+    if catalog in STANDALONE_UPDATES and (b"example.hello\t" in initial or b"Postcard from bundle:" not in initial):
         raise RuntimeError("expected standalone Postcard without Hello")
     if catalog == "clean" and b"Would remove 1 generation(s)" not in initial:
         raise RuntimeError("preview missed interrupted install")
@@ -283,7 +291,7 @@ def catalog_refresh(base, send, catalog):
         packages = [repo.hello(base, 2)]
     if catalog in ("dependencies", "missing", "remove", "clean", "coordinated"):
         packages.append(repo.build_app(base, "postcard", 2, hello_revision=2))
-    if catalog == "new-dependency":
+    if catalog in DEPENDENCY_RECOVERY:
         packages.append(repo.build_app(base, "postcard", 2, hello_revision=2,
                                        executable=repo.OS / "build/srvrapprepo/crash.elf"))
     repo.publish(base, packages)
@@ -315,13 +323,17 @@ def catalog_refresh(base, send, catalog):
             return
         print("PASS: desktop installed missing Hello with Postcard and rollback restored standalone mode")
         return
-    if catalog == "new-dependency":
-        send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2", b"example.postcard\t1.0.0-2",
-             b"Test release started", b"restored previous release of example.postcard after crash",
-             b"example.postcard\t1.0.0-1", b"Automatic updates for example.postcard disabled.",
-             b"Removed unused dependency example.hello.", b"Postcard from bundle: Greetings from Postcard!",
-             b"Removed 2 generation(s)", b"catalog-ok")
-        print("PASS: Postcard crash restored standalone mode and separate maintenance retired unused Hello")
+    if catalog in DEPENDENCY_RECOVERY:
+        automatic = catalog == "rollback-remove"
+        outcome = b"No unused dependencies." if automatic else b"Removed unused dependency example.hello."
+        output = send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2", b"example.postcard\t1.0.0-2",
+                      b"Test release started", b"restored previous release of example.postcard after crash",
+                      b"after-recovery", b"example.postcard\t1.0.0-1", b"Automatic updates for example.postcard disabled.",
+                      outcome, b"Postcard from bundle: Greetings from Postcard!", b"Removed 2 generation(s)", b"catalog-ok")
+        remaining = output.split(b"after-recovery", 1)[1]
+        if (b"example.hello\t" in remaining) == automatic:
+            raise RuntimeError("unexpected Hello activation after rollback")
+        print("PASS: Postcard crash restored standalone mode and removal followed profile consent")
         return
     if catalog == "coordinated":
         send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2", b"example.postcard\t1.0.0-2",
@@ -472,6 +484,8 @@ if __name__ == "__main__":
                          help="recover an exact dependency pair after a fatal signal")
     desktop.add_argument("--new-dependency-rollback", dest="catalog", action="store_const", const="new-dependency",
                          help="restore an app that installed a new dependency before crashing")
+    desktop.add_argument("--rollback-auto-remove", dest="catalog", action="store_const", const="rollback-remove",
+                         help="remove newly unused Hello automatically when Postcard rolls back")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
@@ -480,7 +494,7 @@ if __name__ == "__main__":
         repo.initialize(base)
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
-        if args.catalog in ("missing", "remove", "clean", "new-dependency"):
+        if args.catalog in STANDALONE_UPDATES:
             repo.publish(base, [repo.build_app(base, "postcard", 1, standalone=True)])
         else:
             repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])

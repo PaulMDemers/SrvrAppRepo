@@ -374,9 +374,27 @@ To enable recovery for the previous example, run
 `srvpkg auto-rollback enable --coordinated --on-crash` before launching
 the updated Postcard. Omit `--on-crash` for launch failures only.
 Recovery checks the whole transaction and restores only packages that
-had an earlier release. Newly installed dependencies stay active and
-cannot trigger recovery themselves. Use `srvpkg auto-remove plan` to
-check which are unused. Shared dependencies stay installed.
+had an earlier release. Newly installed dependencies cannot trigger
+recovery themselves. They stay installed unless separately enabled
+removal finds them unused.
+
+### Remove unused dependencies after rollback
+
+Run `make vm-rollback-auto-remove` to repeat the Postcard crash with
+removal enabled before the update. To set up the same policies in a
+profile with automatic catalog refresh enabled, run
+
+```sh
+srvpkg auto-update enable example.postcard --install-missing
+srvpkg auto-rollback enable --coordinated --on-crash
+srvpkg auto-remove enable
+```
+
+When Postcard returns to its standalone release, the launcher immediately
+checks the profile for unused dependencies. The guest verifies that Hello
+is gone before running cleanup. Shared, running, explicitly installed and
+update-enrolled dependencies stay active. A failed maintenance pass leaves
+the restored app in place. Retry with `srvpkg auto-remove check`.
 
 ### Remove unused dependencies automatically
 
@@ -401,8 +419,8 @@ Postcard. Use `srvpkg clean` or enable automatic cleanup to reclaim inactive fil
 
 The setting starts disabled per profile. Only new implicit installations
 from a repository plan or `--install-missing` qualify. The client checks
-after a successful `remove` or `auto-update check`, including desktop
-checks. Run `srvpkg auto-remove check` for an immediate local pass while
+after a successful `remove`, `auto-update check`, manual rollback (including
+`--group`) or automatic recovery. Run `srvpkg auto-remove check` for a local pass while
 enabled. Preview works even with the policy disabled. The mirror needs no
 extra metadata or network request.
 
@@ -424,8 +442,9 @@ srvpkg auto-clean check
 ```
 
 This profile setting starts disabled. It works independently of
-`auto-remove` and requires no mirror changes. Successful installs, removals
-and automatic update checks trigger cleanup. An enabled `auto-remove check`
+`auto-remove` and requires no mirror changes. Successful installs, removals,
+manual rollbacks and automatic update checks trigger cleanup. The launcher
+leaves inactive files for a later cleanup pass. An enabled `auto-remove check`
 also runs cleanup after processing dependencies. Active, rollback and
 running generations are retained. Use `srvpkg auto-clean disable` to
 return to manual cleanup, or `srvpkg clean` for a single pass at any time.
