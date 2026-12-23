@@ -104,6 +104,76 @@ class RepositoryTest(unittest.TestCase):
         self.cli("install", "--repo", "example.hello")
         return url, requests
 
+    def test_sources_pins_and_conflicting_packages(self):
+        self.assertIn("No configured", self.cli("sources"))
+        self.cli("update", self.origin, self.root)
+        other = self.base / "other"
+        repo.initialize(other)
+        repo.publish(other, [repo.hello(other, 2)])
+        handler = partial(QuietHandler, directory=str(other / "public"))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        opt = ("--source", "extras-2")
+        self.cli(*opt, "update", origin, other / "private/root.json")
+        listing = self.cli("sources")
+        self.assertIn("[default]\nOrigin: " + self.origin, listing)
+        self.assertIn("[extras-2]\nOrigin: " + origin, listing)
+        self.assertEqual(self.cli("source"), self.cli("--source", "default", "source"))
+        self.cli(*opt, "update", self.origin, self.root, error="pinned root")
+        self.assertIn("1.0.0-1", self.cli("search", "hello"))
+        self.assertIn("1.0.0-2", self.cli(*opt, "search", "hello"))
+        self.assertEqual(self.cli("search", "--all", "hello").count("example.hello"), 2)
+        self.cli("trust", other / "private/publisher.hex", "Other")
+        self.cli(*opt, "plan", "example.hello")
+        self.cli(*opt, "install", "--repo", "example.hello")
+        self.assertIn("1.0.0-2", self.cli("list"))
+        (self.metadata / "targets.json").write_bytes(b"{}")
+        repo.publish(other, [repo.hello(other, 3)])
+        self.cli("update", "--all", error="[default]")
+        self.assertIn("1.0.0-3", self.cli(*opt, "search", "hello"))
+        self.assertIn("1.0.0-1", self.cli("search", "hello"))
+
+    def test_sources_never_share_enrollment_even_at_the_same_origin(self):
+        url, requests = self.installed_mirror()
+        opt = ("--source", "beta")
+        app = "example.hello"
+        self.cli(*opt, "update", url, self.root, self.base / "private/tls/ca.pem")
+        self.cli("auto-refresh", "enable")
+        self.cli(*opt, "auto-refresh", "enable")
+        self.cli(*opt, "auto-update", "enable", app)
+        self.assertIn("disabled", self.cli("auto-update", "status", app))
+        self.cli("auto-update", "disable", app, error="another source")
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.cli("auto-refresh", "disable")
+        requests.clear()
+        result = self.cli("auto-update", "check", "--all")
+        self.assertIn("[beta]", result)
+        self.assertNotIn("[default]", result)
+        self.assertEqual(requests.count("/metadata/timestamp.json"), 1)
+        self.assertIn("1.0.0-2", self.cli("list"))
+        self.assertIn("enabled", self.cli(*opt, "auto-update", "status", app))
+        self.cli(*opt, "auto-update", "disable", app)
+
+    def test_sources_names_and_limit(self):
+        for name in ("", ".", "../etc", "Bad", "a/b", "a b", "1", "-x", "a" * 32):
+            self.cli("--source", name, "source", error="Invalid repository source")
+        self.cli("--source", "test", "install", self.first, error="Usage")
+        self.cli("--source", "test", "hold", "example.hello", error="Usage")
+        self.cli("update", self.origin, self.root)
+        folder = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository"
+        for i in range(15):
+            (folder / f"active-test{i}").write_bytes((folder / "active").read_bytes())
+        self.cli("--source", "extra", "update", self.origin, self.root, error="Too many")
+        self.cli("--source", "test0", "update")
+        (folder / "active-test0").unlink()
+        (folder / "active-test0").symlink_to("active")
+        self.cli("--source", "test0", "source", error="Cannot read")
+
     def allow_missing(self, before_get=None):
         _, requests = self.installed_mirror(before_get)
         self.cli("auto-refresh", "enable")

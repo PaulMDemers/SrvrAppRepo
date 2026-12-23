@@ -157,11 +157,15 @@ srvpkg auto-update enable example.postcard --install-missing || exit 1
 srvpkg auto-clean plan || exit 1
 srvpkg auto-clean enable || exit 1
 """
+        if catalog == "refresh":
+            setup = setup.replace("srvpkg ", "srvpkg --source extras ")
         setup += "echo catalog-ready\n"
         verify = PROFILE + """srvpkg source || exit 1
 srvpkg search hello || exit 1
 srvpkg list || exit 1
 """
+        if catalog == "refresh":
+            verify = verify.replace("srvpkg source", "srvpkg sources").replace("srvpkg search", "srvpkg search --all")
         if catalog in ("crash", "resume"):
             verify += """if srvapp run example.hello -- --ordinary; then exit 1; fi
 srvpkg auto-update status example.hello || exit 1
@@ -268,6 +272,8 @@ srvpkg history example.hello || exit 1
 srvpkg auto-refresh disable || exit 1
 echo resume-ok
 """).encode()
+        elif catalog == "refresh":
+            verify += "srvpkg --source extras auto-refresh disable || exit 1\n"
         else:
             verify += "srvpkg auto-refresh disable || exit 1\n"
         verify += "echo catalog-ok\n"
