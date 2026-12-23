@@ -513,18 +513,124 @@ class RepositoryTest(unittest.TestCase):
         self.assertNotIn("restored", self.broken_launch("example.postcard"))
         self.assertEqual([p.read_bytes() for p in markers], active)
 
-    def test_coordinated_rollback_skips_first_installations(self):
-        self.allow_missing()
-        self.cli("auto-rollback", "enable", "--coordinated")
+    def update_with_dependency(self):
+        requests = self.allow_missing()
         repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2),
                                  self.fixture("reader", [])])
         self.cli("auto-update", "check")
+        requests.clear()
         store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
-        markers = [store / app / "active" for app in ("example.hello", "example.reader")]
-        active = [p.read_text() for p in markers]
-        (markers[0].parent / active[0].splitlines()[0] / "Contents/manifest.json").unlink()
+        return store / "example.hello", store / "example.reader", requests
+
+    def test_new_dependency_rollback_keeps_install_until_separate_removal(self):
+        app, reader, requests = self.update_with_dependency()
+        current, previous = (app / "active").read_text().splitlines()
+        added = (reader / "active").read_bytes()
+        (app / current / "Contents/manifest.json").unlink()
+        self.cli("auto-rollback", "enable", "--on-crash")
         self.assertNotIn("restored", self.broken_launch())
+        self.cli("auto-rollback", "enable", "--coordinated")
+        self.assertIn("restored", self.broken_launch())
+        self.assertEqual((app / "active").read_text(), previous + "\n\n")
+        self.assertEqual((reader / "active").read_bytes(), added)
+        self.assertIn("disabled", self.cli("auto-update", "status", "example.hello"))
+        self.cli("rollback", "example.hello", error="No rollback")
+        self.assertIn("Would remove unused dependency example.reader", self.cli("auto-remove", "plan"))
+        self.cli("auto-remove", "check", error="disabled")
+        self.cli("auto-remove", "enable")
+        self.assertIn("Removed unused dependency example.reader", self.cli("auto-remove", "check"))
+        self.assertFalse((reader / "active").exists())
+        self.assertIn("Removed 2 generation(s)", self.cli("clean"))
+        self.assertEqual(requests, [])
+
+    def test_new_dependency_rollback_rechecks_added_member(self):
+        app, reader, _ = self.update_with_dependency()
+        self.cli("auto-rollback", "enable", "--coordinated")
+        # The first installation itself cannot trigger a rollback.
+        entry = reader / (reader / "active").read_text().splitlines()[0] / "Contents/manifest.json"
+        manifest = entry.read_bytes()
+        entry.unlink()
+        self.assertNotIn("restored", self.broken_launch("example.reader"))
+        entry.write_bytes(manifest)
+        active = (app / "active").read_bytes()
+        (app / active.splitlines()[0].decode() / "Contents/manifest.json").unlink()
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository"
+        for path in (config / "rollback-example.reader", entry.parents[1] / ".srvpkg-receipt",
+                     reader / "active"):
+            with self.subTest(path=path):
+                saved = path.read_bytes()
+                path.unlink()
+                self.assertNotIn("restored", self.broken_launch())
+                self.assertEqual((app / "active").read_bytes(), active)
+                path.write_bytes(saved)
+        self.assertIn("restored", self.broken_launch())
+
+    def test_new_dependency_rollback_keeps_shared_transitive_install(self):
+        self.allow_missing()
+        self.cli("auto-rollback", "enable", "--coordinated")
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2),
+                                 self.fixture("reader", [("shared", 1)]), self.fixture("shared", [])])
+        self.cli("auto-update", "check")
+        self.cli("install", self.fixture("other", [("shared", 1)]))
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        (app / (app / "active").read_text().splitlines()[0] / "Contents/manifest.json").unlink()
+        self.assertIn("restored", self.broken_launch())
+        self.cli("auto-remove", "enable")
+        self.assertEqual(self.cli("auto-remove", "check").strip(), "Removed unused dependency example.reader.")
+        self.assertIn("example.shared", self.cli("list"))
+
+    def test_new_dependency_rollback_restores_multiple_upgrades(self):
+        self.enroll_pair()
+        self.cli("auto-update", "enable", "example.postcard", "--install-missing")
+        self.cli("auto-rollback", "enable", "--coordinated")
+        repo.publish(self.base, [repo.hello(self.base, 2), self.fixture("reader", []),
+                                 self.fixture("postcard", [("hello", 2), ("reader", 1)], revision=2)])
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.postcard"
+        (app / (app / "active").read_text().splitlines()[0] / "Contents/manifest.json").unlink()
+        self.assertIn("restored", self.broken_launch("example.postcard"))
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 3)
+        self.assertIn("example.reader", self.cli("auto-remove", "plan"))
+
+    def test_new_dependency_rollback_respects_pin_from_new_package(self):
+        self.enroll_pair()
+        self.cli("auto-update", "enable", "example.postcard", "--install-missing")
+        self.cli("auto-rollback", "enable", "--coordinated")
+        # Reader would remain active and still require the rejected Hello.
+        repo.publish(self.base, [repo.hello(self.base, 2), self.fixture("reader", [("hello", 2)]),
+                                 self.fixture("postcard", [("reader", 1)], revision=2)])
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        markers = [store / ("example." + name) / "active" for name in ("hello", "postcard", "reader")]
+        active = [p.read_text() for p in markers]
+        (markers[1].parent / active[1].splitlines()[0] / "Contents/manifest.json").unlink()
+        self.assertNotIn("restored", self.broken_launch("example.postcard"))
         self.assertEqual([p.read_text() for p in markers], active)
+
+    def test_new_dependency_rollback_respects_explicit_install(self):
+        app, reader, _ = self.update_with_dependency()
+        self.cli("install", "--repo", "example.reader")
+        self.cli("auto-rollback", "enable", "--coordinated")
+        self.cli("auto-remove", "enable")
+        (app / (app / "active").read_text().splitlines()[0] / "Contents/manifest.json").unlink()
+        self.assertIn("restored", self.broken_launch())
+        self.assertIn("No unused", self.cli("auto-remove", "check"))
+        self.assertTrue((reader / "active").exists())
+
+    def test_new_dependency_rollback_replays_one_restored_marker(self):
+        app, reader, _ = self.update_with_dependency()
+        current, previous = (app / "active").read_bytes().splitlines()
+        added = (reader / "active").read_bytes()
+        record = struct.pack("<I64s40s40s", 0x80000001, b"example.hello", previous, current)
+        journal = app.parent / ".package-group"
+        journal.write_bytes(record.ljust(4 + 16 * 144, b"\0"))
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+        self.cli("clean")
+        self.assertFalse(journal.exists())
+        self.assertEqual((app / "active").read_bytes(), previous + b"\n\n")
+        self.assertEqual((reader / "active").read_bytes(), added)
 
     def test_coordinated_rollback_restores_whole_chain_only(self):
         repo.publish(self.base, [self.fixture("reader", [("postcard", 1)]),

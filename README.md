@@ -262,12 +262,10 @@ srvpkg auto-rollback enable --coordinated --on-crash
 srvpkg auto-rollback status
 ```
 
-Each enable command replaces the previous settings. Recovery applies
-only to packages upgraded together with a previous release for every
-member. A newly installed dependency, a changed member or an incompatible
-pin from another app prevents automatic group rollback. A successful
-restore suspends automatic updates for the whole set. Check `srvpkg list`
-and re-enroll each package when fixed versions are available.
+Each enable command replaces the previous settings. A changed transaction
+member or an incompatible pin prevents automatic group rollback. A
+successful restore suspends automatic updates for the restored packages.
+Check `srvpkg list` and re-enroll each package when fixes are available.
 
 ### Install Postcard with its exact dependency
 
@@ -363,6 +361,22 @@ updater installs them without enrolling them for future upgrades.
 Rolling back Postcard leaves Hello installed. Run
 `srvpkg auto-update enable example.postcard` without the flag to allow
 only upgrades of already installed packages.
+
+### Recover an update that installed a dependency
+
+Run `make vm-new-dependency-rollback` for a disposable guest test. It starts
+with standalone Postcard, then installs Hello alongside a signed Postcard
+update that aborts. The guest restores standalone Postcard. A separate
+maintenance pass removes the unused Hello and reclaims both inactive
+generations. The test then launches Postcard again.
+
+To enable recovery for the previous example, run
+`srvpkg auto-rollback enable --coordinated --on-crash` before launching
+the updated Postcard. Omit `--on-crash` for launch failures only.
+Recovery checks the whole transaction and restores only packages that
+had an earlier release. Newly installed dependencies stay active and
+cannot trigger recovery themselves. Use `srvpkg auto-remove plan` to
+check which are unused. Shared dependencies stay installed.
 
 ### Remove unused dependencies automatically
 
