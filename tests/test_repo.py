@@ -7,6 +7,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
+import select
+import signal
 import shutil
 import ssl
 import struct
@@ -269,6 +272,93 @@ class RepositoryTest(unittest.TestCase):
         app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
         current, previous = (app / "active").read_text().splitlines()
         return app, app / current, app / previous, requests
+
+    def installed_crash_fixture(self):
+        # The launcher executes this test binary on the host. Use a signed,
+        # static native test release instead of executing a guest ELF here.
+        if platform.system() != "Linux" or platform.machine() != "x86_64":
+            self.skipTest("requires native x86_64 Linux execution")
+        binary = self.base / "test-release"
+        subprocess.run(["cc", "-static", "-no-pie", Path(__file__).with_name("crash_app.c"),
+                        "-o", binary], check=True)
+        _, requests = self.installed_mirror()
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello")
+        repo.publish(self.base, [repo.build_app(self.base, "hello", 2, executable=binary)])
+        self.cli("auto-update", "check")
+        requests.clear()
+        return requests
+
+    def run_fixture(self, *args):
+        return subprocess.run([repo.OS / "build/tools/srvapp-host", "run", "example.hello", "--", *args],
+                              env=self.env, cwd=self.base, capture_output=True, text=True, timeout=10)
+
+    def test_crash_rollback_distinguishes_exit_codes_and_signals(self):
+        requests = self.installed_crash_fixture()
+        self.cli("auto-rollback", "enable")
+        self.assertIn("after a crash disabled", self.cli("auto-rollback", "status"))
+        self.assertEqual(self.run_fixture().returncode, -signal.SIGABRT)
+        self.assertIn("1.0.0-2", self.cli("list"))
+        self.cli("auto-rollback", "enable", "--on-crash")
+        self.assertIn("after a crash enabled", self.cli("auto-rollback", "status"))
+        for arg, code in [("--healthy", 0), ("--ordinary", 134), ("--terminate", 143)]:
+            result = self.run_fixture(arg)
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertNotIn("restored", result.stderr)
+            self.assertIn("1.0.0-2", self.cli("list"))
+        result = self.run_fixture()
+        self.assertEqual(result.returncode, 134)
+        self.assertIn("restored previous release of example.hello after crash", result.stderr)
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.assertIn("disabled", self.cli("auto-update", "status", "example.hello"))
+        self.assertEqual(requests, [])
+        self.cli("auto-update", "check")
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+
+    def crash_while(self, change):
+        self.cli("auto-rollback", "enable", "--on-crash")
+        command = [repo.OS / "build/tools/srvapp-host", "run", "example.hello", "--", "--wait"]
+        with subprocess.Popen(command, env=self.env, cwd=self.base, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as running:
+            try:
+                self.assertTrue(select.select([running.stdout], [], [], 10)[0])
+                self.assertEqual(running.stdout.readline().strip(), "Test release started")
+                change()
+                _, errors = running.communicate("x\n", timeout=10)
+                self.assertEqual(running.returncode, 134, errors)
+                self.assertNotIn("restored", errors)
+            finally:
+                if running.poll() is None:
+                    running.communicate(timeout=10)
+
+    def test_crash_rollback_rechecks_opt_out_and_policy_damage(self):
+        self.installed_crash_fixture()
+        self.crash_while(lambda: self.cli("auto-rollback", "disable"))
+        self.crash_while(lambda: self.cli("auto-rollback", "enable"))
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/auto-rollback"
+        self.crash_while(lambda: policy.write_bytes(b"enabled\non-crash"))
+        self.assertIn("1.0.0-2", self.cli("list"))
+
+    def test_crash_rollback_does_not_revert_a_newer_upgrade(self):
+        self.installed_crash_fixture()
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        self.crash_while(lambda: self.cli("auto-update", "check"))
+        self.assertIn("1.0.0-3", self.cli("list"))
+        self.assertIn("enabled", self.cli("auto-update", "status", "example.hello"))
+
+    def test_crash_rollback_respects_repository_lock_and_reverse_pins(self):
+        self.installed_crash_fixture()
+        self.cli("auto-rollback", "enable", "--on-crash")
+        lock = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/lock"
+        with lock.open("r+b") as handle:
+            fcntl.lockf(handle, fcntl.LOCK_EX)
+            self.assertEqual(self.run_fixture().returncode, 134)
+        self.assertIn("1.0.0-2", self.cli("list"))
+        self.cli("install", repo.build_app(self.base, "postcard", 1, hello_revision=2))
+        self.assertEqual(self.run_fixture().returncode, 134)
+        self.assertIn("1.0.0-2", self.cli("list"))
+        self.cli("remove", "example.postcard")
+        self.assertIn("restored previous", self.run_fixture().stderr)
 
     def test_launch_rollback_requires_consent_and_stops_reinstall(self):
         self.assertIn("disabled", self.cli("auto-rollback", "status"))

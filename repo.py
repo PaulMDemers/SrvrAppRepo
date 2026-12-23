@@ -76,7 +76,7 @@ def package_tool(*args):
     return subprocess.check_output([sys.executable, OS / "tools/srvpkg.py", *args], cwd=OS)
 
 
-def build_app(base, name, revision, *, hello_revision=None, standalone=False):
+def build_app(base, name, revision, *, hello_revision=None, standalone=False, executable=None):
     assets = HERE / "packages" / name
     recipe = json.loads((assets / "recipe.json").read_bytes())
     recipe["revision"] = revision
@@ -90,9 +90,9 @@ def build_app(base, name, revision, *, hello_revision=None, standalone=False):
         recipe["requires"][0]["revision"] = hello_revision
     if name == "hello":
         assets = OS / "examples/hello-bundle"
-        executable = OS / "build/examples/hello-bundle/hello.elf"
+        executable = executable or OS / "build/examples/hello-bundle/hello.elf"
     else:
-        executable = OS / "build/srvrapprepo" / f"{name}.elf"
+        executable = executable or OS / "build/srvrapprepo" / f"{name}.elf"
     out = base / f"{name}-{recipe['version']}-{revision}.srvpkg"
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         work = Path(tmp)

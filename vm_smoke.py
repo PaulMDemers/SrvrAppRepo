@@ -120,11 +120,13 @@ cp /fat/repo/portable.json $XDG_CONFIG_HOME/srvros/portable.json || exit 1
 srvpkg update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1
 srvpkg auto-refresh enable || exit 1
 """
-        if catalog in ("updates", "dependencies", "rollback"):
+        if catalog in ("updates", "dependencies", "rollback", "crash"):
             setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg install --repo example.hello || exit 1
 srvpkg auto-update enable example.hello || exit 1
 """
+        if catalog == "crash":
+            setup += "srvpkg auto-rollback enable --on-crash || exit 1\nsrvpkg auto-clean enable || exit 1\n"
         if catalog == "rollback":
             setup += "srvpkg auto-rollback enable || exit 1\nsrvpkg auto-clean enable || exit 1\n"
         if catalog == "dependencies":
@@ -151,13 +153,20 @@ srvpkg auto-clean enable || exit 1
 srvpkg search hello || exit 1
 srvpkg list || exit 1
 """
+        if catalog == "crash":
+            verify += """if srvapp run example.hello -- --ordinary; then exit 1; fi
+srvpkg auto-update status example.hello || exit 1
+if srvapp run example.hello; then exit 1; fi
+"""
         if catalog == "rollback":
             # Damage only the freshly upgraded entry in the disposable profile.
             verify += """app=$XDG_DATA_HOME/srvros/apps/example.hello
 generation=$(head -n 1 $app/active)
 rm $app/$generation/Contents/bin/hello || exit 1
 if srvapp run example.hello -- --check; then exit 1; fi
-srvpkg list || exit 1
+"""
+        if catalog in ("rollback", "crash"):
+            verify += """srvpkg list || exit 1
 srvpkg auto-update status example.hello || exit 1
 srvapp run example.hello -- --check || exit 1
 srvpkg auto-clean check || exit 1
@@ -245,7 +254,11 @@ def catalog_refresh(base, send, catalog):
         raise RuntimeError("expected standalone Postcard without Hello")
     if catalog == "clean" and b"Would remove 1 generation(s)" not in initial:
         raise RuntimeError("preview missed interrupted install")
-    packages = [repo.hello(base, 2)]
+    if catalog == "crash":
+        executable = repo.OS / "build/srvrapprepo/crash.elf"
+        packages = [repo.build_app(base, "hello", 2, executable=executable)]
+    else:
+        packages = [repo.hello(base, 2)]
     if catalog in ("dependencies", "missing", "remove", "clean"):
         packages.append(repo.build_app(base, "postcard", 2, hello_revision=2))
     repo.publish(base, packages)
@@ -284,6 +297,14 @@ def catalog_refresh(base, send, catalog):
              b"Automatic updates for example.hello disabled.",
              b"Automatic updates for example.postcard disabled.", b"catalog-ok")
         print("PASS: desktop upgraded Hello and Postcard together and group rollback restored both")
+        return
+    if catalog == "crash":
+        send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
+             b"Test release returning 134", b"Automatic updates for example.hello enabled.",
+             b"Test release started", b"restored previous release of example.hello after crash",
+             b"example.hello\t1.0.0-1", b"Automatic updates for example.hello disabled.",
+             b"Bundle resource: Hello from SrvrOS!", b"Removed 1 generation(s)", b"catalog-ok")
+        print("PASS: ordinary exit retained the upgrade, SIGABRT restored Hello and suspended updates")
         return
     if catalog == "rollback":
         send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
@@ -404,6 +425,8 @@ if __name__ == "__main__":
                          help="clean inactive generations at login and after dependency removal")
     desktop.add_argument("--auto-rollback", dest="catalog", action="store_const", const="rollback",
                          help="restore the previous release after a failed managed launch")
+    desktop.add_argument("--crash-rollback", dest="catalog", action="store_const", const="crash",
+                         help="restore the previous release after a fatal signal in a launched app")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")

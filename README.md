@@ -220,11 +220,32 @@ srvpkg auto-rollback status
 
 The policy starts disabled. It covers independent automatic upgrades when
 launching by application ID. A failed bundle validation or a loader rejection
-can trigger recovery. Program exits and coordinated dependency upgrades are
-outside this first version. A recovered launch reports failure so you can
+can trigger recovery. Coordinated dependency upgrades require group
+rollback. A recovered launch reports failure so you can
 decide when to retry. Check `srvpkg list` and `srvpkg auto-update status
 example.hello` before re-enrolling Hello once a fixed version is available.
 Use `srvpkg auto-rollback disable` to opt out.
+
+### Recover from a crash after launch
+
+To also watch an independently upgraded app for fatal signals, opt in
+before launching it.
+
+```sh
+srvpkg auto-rollback enable --on-crash
+srvpkg auto-rollback status
+```
+
+The desktop and `srvapp run` by ID can recover from SIGABRT, SIGSEGV, SIGILL
+and SIGFPE. An ordinary error exit or a forced stop leaves the app in place.
+A crash in an older process cannot undo a newer upgrade. Recovery suspends
+updates for the restored app until you explicitly re-enroll it. Use
+`srvpkg auto-rollback enable` to return to launch-only recovery.
+
+Run `make vm-crash-rollback` to publish a test-only Hello update in a
+disposable mirror. The guest checks that a normal exit of 134 keeps the
+upgrade, then that SIGABRT restores the original Hello. It launches the
+restored release and cleans up the failed generation.
 
 ### Install Postcard with its exact dependency
 
