@@ -229,7 +229,11 @@ class RepositoryTest(unittest.TestCase):
         journal.write_bytes(record.ljust(4 + 16 * 144, b"\0"))
         path.unlink()
         self.assertIn("example.reader", self.cli("list"))
-        self.cli("clean")
+        self.cli("auto-clean", "plan", error="storage")
+        self.assertTrue(journal.exists())
+        self.assertFalse(path.exists())
+        self.cli("auto-clean", "enable")
+        self.cli("auto-clean", "check")
         self.assertFalse(journal.exists())
         self.assertTrue(path.is_file())
         self.assertIn("example.reader", self.cli("list"))
@@ -851,6 +855,103 @@ class RepositoryTest(unittest.TestCase):
         self.trust()
         self.cli("install", "--repo", "example.both")
         return Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+
+    def test_cleanup_opt_in_preview_and_local_install(self):
+        self.trust()
+        self.assertIn("disabled", self.cli("auto-clean", "status"))
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        for release in (self.first, repo.hello(self.base, 2), repo.hello(self.base, 3)):
+            self.cli("install", release)
+        self.assertEqual(len(list(app.glob("p-*.app"))), 3)
+        self.assertIn("Would remove 1 generation(s)", self.cli("auto-clean", "plan"))
+        self.cli("auto-clean", "check", error="disabled")
+        self.cli("auto-clean", "enable")
+        self.assertIn("enabled", self.cli("auto-clean", "status"))
+        self.assertIn("disabled", self.cli("auto-remove", "status"))
+        self.assertEqual(len(list(app.glob("p-*.app"))), 3)
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/auto-clean"
+        policy.write_bytes(b"enabled")
+        self.cli("auto-clean", "check", error="disabled")
+        self.cli("auto-clean", "enable")
+        self.assertIn("Removed 2 generation(s)", self.cli("install", repo.hello(self.base, 4)))
+        self.assertEqual({p.name for p in app.glob("p-*.app")}, set((app / "active").read_text().splitlines()))
+        self.assertIn("1.0.0-3", self.cli("rollback", "example.hello"))
+        self.cli("auto-clean", "disable")
+        self.cli("remove", "example.hello")
+        self.assertTrue(app.exists())
+        self.assertIn("Removed 2 generation(s)", self.cli("clean"))
+        self.assertFalse(app.exists())
+
+    def test_cleanup_after_repository_install_and_separate_removal(self):
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        stage = store / "example.hello/p-1-1.app"
+        stage.mkdir(parents=True)
+        self.cli("auto-clean", "enable")
+        self.cli("plan", "example.postcard")
+        self.assertTrue(stage.exists())
+        self.cli("install", "--repo", "example.postcard")
+        self.assertFalse(stage.exists())
+        self.cli("remove", "example.postcard")
+        self.assertFalse((store / "example.postcard").exists())
+        self.assertIn("example.hello", self.cli("list"))
+        self.cli("auto-remove", "enable")
+        self.cli("auto-remove", "plan")
+        self.assertTrue((store / "example.hello/active").exists())
+        self.assertIn("Removed 1 generation(s)", self.cli("auto-remove", "check"))
+        self.assertFalse((store / "example.hello").exists())
+
+    def test_cleanup_on_desktop_update_keeps_rollback_and_running_generation(self):
+        self.installed_mirror()
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello")
+        self.cli("auto-clean", "enable")
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        first = app / (app / "active").read_text().splitlines()[0]
+        executable = first / "sleep"
+        shutil.copy2("/bin/sleep", executable)
+        stage = app / "p-1-1.app"
+        stage.mkdir()
+        with subprocess.Popen([executable, "90"]) as process:
+            try:
+                self.cli("auto-refresh", "check")
+                self.assertTrue(stage.exists())
+                for revision in (2, 3):
+                    repo.publish(self.base, [repo.hello(self.base, revision)])
+                    result = self.cli("auto-update", "check")
+                self.assertIsNone(process.poll())
+                self.assertIn("Kept 1 in use", result)
+                self.assertFalse(stage.exists())
+                self.assertTrue(first.exists())
+                self.assertIn("Kept 1 in use", self.cli("auto-clean", "plan"))
+            finally:
+                process.terminate()
+        self.assertIn("Removed 1 generation(s)", self.cli("auto-clean", "check"))
+        self.assertFalse(first.exists())
+        self.assertIn("1.0.0-2", self.cli("rollback", "example.hello"))
+        self.assertIn("1.0.0-3", self.cli("rollback", "example.hello"))
+        self.assertIn("Removed 0 generation(s)", self.cli("auto-clean", "check"))
+
+    def test_cleanup_defers_on_lock_and_bad_activation(self):
+        self.trust()
+        self.cli("install", self.first)
+        self.cli("auto-clean", "enable")
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        lock = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/lock"
+        with lock.open("r+b") as handle:
+            fcntl.lockf(handle, fcntl.LOCK_EX)
+            self.cli("remove", "example.hello")
+        self.assertFalse((app / "active").exists())
+        generation, = app.glob("p-*.app")
+        (app / "active").write_bytes(b"truncated")
+        for action in ("plan", "check"):
+            self.cli("auto-clean", action, error="storage")
+            self.assertTrue(generation.exists())
+        (app / "active").unlink()
+        self.assertIn("Removed 1 generation(s)", self.cli("auto-clean", "check"))
+        self.assertFalse(app.exists())
 
     def test_removal_consent_preview_and_order(self):
         self.assertIn("disabled", self.cli("auto-remove", "status"))
