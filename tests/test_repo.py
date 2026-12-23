@@ -401,6 +401,64 @@ class RepositoryTest(unittest.TestCase):
         self.assertFalse(current.exists())
         self.assertTrue(previous.exists())
 
+    def test_update_plan_uses_only_cached_metadata(self):
+        _, requests = self.installed_mirror()
+        self.assertIn("Paused", self.cli("auto-update", "plan"))
+        self.cli("auto-refresh", "enable")
+        self.assertIn("not enrolled", self.cli("auto-update", "plan"))
+        self.cli("auto-update", "enable", "example.hello", "--install-missing")
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        requests.clear()
+        self.assertIn("Keep (no newer release)", self.cli("auto-update", "plan"))
+        self.assertEqual(requests, [])
+        self.cli("auto-refresh", "check")
+        requests.clear()
+        home = Path(self.env["HOME"])
+        def snapshot():
+            return {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+        before = snapshot()
+        plan = self.cli("auto-update", "plan", "example.hello")
+        self.assertIn("example.hello\t1.0.0-1\t1.0.0-2\tyes\tUpdate", plan)
+        self.assertIn("1 candidate(s) in 1 package(s)", plan)
+        self.cli("auto-update", "plan", "example.hell", error="not active")
+        self.cli("auto-update", "plan", "../other", error="Invalid package ID")
+        self.cli("auto-update", "plan", "example.hello", "extra", error="Usage")
+        self.assertEqual(requests, [])
+        self.assertEqual(snapshot(), before)
+        self.cli("auto-refresh", "disable")
+        self.assertIn("Paused", self.cli("auto-update", "plan"))
+
+    def test_update_plan_filters_and_verifies_catalog(self):
+        requests = self.enroll_pair()
+        self.publish_pair(2)
+        self.cli("auto-refresh", "check")
+        requests.clear()
+        plan = self.cli("auto-update", "plan")
+        self.assertIn("2 candidate(s) in 2 package(s)", plan)
+        self.assertNotIn("example.postcard", self.cli("auto-update", "plan", "example.hello"))
+        self.cli("auto-update", "disable", "example.postcard")
+        self.assertIn("1 candidate(s) in 2 package(s)", self.cli("auto-update", "plan"))
+        active = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/active"
+        data = active.read_bytes()
+        offset = data.index(b'"sig":"') + len(b'"sig":"')
+        changed = b"1" if data[offset:offset + 1] == b"0" else b"0"
+        active.write_bytes(data[:offset] + changed + data[offset + 1:])
+        self.assertEqual("", self.cli("auto-update", "plan", error="Invalid"))
+        self.assertEqual(requests, [])
+
+    def test_update_plan_preserves_suspension(self):
+        app, _, _, requests = self.upgraded_hello()
+        self.reject_hello_update(app)
+        self.assertIn("Suspended until newer than 1.0.0-2", self.cli("auto-update", "plan"))
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        self.cli("auto-refresh", "check")
+        requests.clear()
+        self.assertIn("example.hello\t1.0.0-1\t1.0.0-3\tno\tResume", self.cli("auto-update", "plan"))
+        self.assertIn("suspended", self.cli("auto-update", "status", app.name))
+        self.assertEqual(requests, [])
+        self.cli("auto-update", "check")
+        self.assertIn("Keep (no newer release)", self.cli("auto-update", "plan"))
+
     def test_history_rollback_cleanup_and_resume(self):
         app, _, _, _ = self.upgraded_hello()
         self.cli("auto-clean", "enable")
@@ -1782,6 +1840,50 @@ class RepositoryTest(unittest.TestCase):
         self.trust()
         self.cli("install", "--repo", "example.both")
         return Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+
+    def test_diagnostics_shared_dependency_chain(self):
+        self.assertIn("Checked 0 package(s)", self.cli("check"))
+        self.install_chain()
+        history = self.cli("history")
+        self.assertIn("Checked 4 package(s) and 4 active dependency pin(s)", self.cli("check"))
+        self.assertIn("Dependency mark: automatic", self.cli("show", "example.hello"))
+        self.assertIn("Dependency mark: none", self.cli("show", "example.both"))
+        why = self.cli("why", "example.hello")
+        for parent in ("left", "right"):
+            self.assertIn(f"Active example.{parent} 1.0.0-1 requires example.hello 1.0.0-1", why)
+            self.assertIn(f"Active example.both 1.0.0-1 requires example.{parent} 1.0.0-1", why)
+        self.assertEqual(why.count(" requires "), 4)
+        self.assertIn("No active or rollback", self.cli("why", "example.both"))
+        self.cli("why", "example.absent", error="not active")
+        self.cli("show", "../other", error="Invalid package ID")
+        self.cli("check", "example.hello", error="Usage")
+        self.assertEqual(history, self.cli("history"))
+
+    def test_diagnostics_active_and_rollback_pins(self):
+        self.enroll_pair()
+        self.publish_pair(2)
+        self.cli("auto-update", "check")
+        self.assertIn("Checked 2 package(s) and 1 active dependency pin(s)", self.cli("check"))
+        shown = self.cli("show", "example.postcard")
+        self.assertIn("Requires: example.hello 1.0.0-2", shown)
+        self.assertIn("Rollback: 1.0.0-1", shown)
+        self.assertIn("Rollback requires: example.hello 1.0.0-1", shown)
+        why = self.cli("why", "example.hello")
+        self.assertIn("Active example.postcard 1.0.0-2 requires example.hello 1.0.0-2", why)
+        self.assertIn("Rollback example.postcard 1.0.0-1 requires example.hello 1.0.0-1", why)
+        hello = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        marker = hello / "active"
+        original = marker.read_bytes()
+        current, previous = original.decode().splitlines()
+        marker.write_text(f"{previous}\n{current}\n")
+        self.cli("check", error="requires example.hello 1.0.0-2 (installed 1.0.0-1)")
+        marker.unlink()
+        self.cli("check", error="requires example.hello 1.0.0-2 (missing)")
+        self.assertFalse(marker.exists())
+        marker.write_bytes(original)
+        (hello / previous / ".srvpkg-receipt").unlink()
+        self.cli("check", error="Cannot read installed packages")
+        self.assertEqual("", self.cli("why", "example.hello", error="Cannot read installed packages"))
 
     def test_cleanup_opt_in_preview_and_local_install(self):
         self.trust()
