@@ -34,6 +34,84 @@ to loopback on port 8443 for HTTPS. Stop it with Ctrl+C. Use `--base /path` befo
 a subcommand for a separate mirror. All generated files under `build/` and
 the virtual environment are ignored by Git.
 
+### Check a proposed publication
+
+The reference mirror offers one release per package ID. If Postcard pins
+Hello revision 1, replacing only Hello with revision 2 would prevent a fresh
+Postcard install. Preview a matching pair, publish it, and verify the result.
+
+```sh
+.venv/bin/python repo.py hello --revision 2
+.venv/bin/python repo.py postcard --revision 2 --hello-revision 2
+.venv/bin/python repo.py publish --dry-run build/hello-1.0.0-2.srvpkg build/postcard-1.0.0-2.srvpkg
+.venv/bin/python repo.py publish --strict build/hello-1.0.0-2.srvpkg build/postcard-1.0.0-2.srvpkg
+.venv/bin/python repo.py check
+```
+
+- `--dry-run` checks the proposed package set and prints the next
+  generation and releases. It uses no metadata signing keys, reserves no
+  generation and writes nothing to the public tree.
+- `--strict` repeats the package checks under the publish lock. It also
+  checks the signed metadata, including expiry and size, before exposing
+  new archives or reserving the generation.
+- `check` reads the published application mirror offline under a shared
+  lock. It compares the public root and generation with the publisher's
+  local state, verifies TUF signatures and metadata links, then checks every
+  indexed archive, publisher signature, manifest and dependency plan.
+  It leaves the mirror unchanged. Run it on the publisher with its
+  original `private/root.json`, `private/catalog.json` and
+  `private/publisher.pub`.
+
+The package checks reject duplicate application IDs, missing or mismatched
+exact requirements, cycles, and fresh installations exceeding 16 downloads
+or 64 MiB of expanded archives. Shared dependencies count once per plan.
+A particular profile may still have conflicts with installed applications.
+The checks cover the application catalog, excluding the separate CA mirror
+and unreferenced pool files. Plain `publish` still allows deliberately
+incomplete dependency sets for development fixtures.
+
+### Withdraw an application
+
+Use a new catalog generation to stop offering an application. Preview the
+change before publishing it.
+
+```sh
+.venv/bin/python repo.py publish --dry-run --withdraw example.postcard
+.venv/bin/python repo.py publish --withdraw example.postcard
+.venv/bin/python repo.py check
+```
+
+Withdrawal always enables strict checks. The resulting catalog must have
+at least one application and satisfy all remaining exact pins. Repeat
+`--withdraw ID` for multiple IDs or supply updated archives for other
+packages in the same publication. Restoring a withdrawn ID requires a
+newer release. Back up `private/catalog.json` to preserve that record.
+
+Withdrawal leaves previously installed applications and archived pool
+files intact. Clients see the change after a successful refresh. A withdrawn
+package can still be available to a client with older, unexpired metadata.
+Use `srvpkg auto-update plan` to identify enrolled packages absent from
+the refreshed catalog.
+
+### Export a static mirror
+
+```sh
+.venv/bin/python repo.py export build/release-2
+```
+
+Choose a new directory under an existing parent outside `public/` and
+`private/`. Export verifies a single generation and assembles a copy
+containing only its four metadata files and currently indexed application
+archives. The copy is independent of the live pool. It excludes the CA
+mirror, local keys, withdrawn archives and other unindexed files.
+An existing destination is left alone. Verification failures leave
+no partial destination.
+
+Serve the exported directory as the application root. Keep the same
+origin for existing clients and distribute the pinned root and publisher
+public key separately to new clients. Export preserves signatures and
+expiry dates. Publish fresh metadata before expiry and export again.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a

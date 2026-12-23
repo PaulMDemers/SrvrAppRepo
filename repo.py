@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 
+import mirror_check
 import mirror_tls
 
 from cryptography.hazmat.primitives import serialization
@@ -126,6 +127,14 @@ def release(item):
     return (*map(int, item["version"].split(".")), item["revision"])
 
 
+def verified_manifest(state, staged):
+    package_tool("verify", staged, "--trusted-key", state / "publisher.pub")
+    manifest = json.loads(package_tool("inspect", staged))["manifest"]
+    if manifest["scope"] != "profile" or any(f.get("size", 0) > 16 << 20 for f in manifest["files"]):
+        raise ValueError("unsupported profile payload")
+    return manifest
+
+
 def import_package(state, pool, filename):
     # Verify the same private copy we hash, inspect, and publish.
     with tempfile.TemporaryDirectory(dir=state) as tmp:
@@ -133,10 +142,7 @@ def import_package(state, pool, filename):
         if not filename.is_file() or filename.stat().st_size > 36 << 20:
             raise ValueError("expected a profile package of at most 36 MiB")
         shutil.copyfile(filename, staged)
-        package_tool("verify", staged, "--trusted-key", state / "publisher.pub")
-        manifest = json.loads(package_tool("inspect", staged))["manifest"]
-        if manifest["scope"] != "profile" or any(f.get("size", 0) > 16 << 20 for f in manifest["files"]):
-            raise ValueError("unsupported profile payload")
+        manifest = verified_manifest(state, staged)
         data = staged.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         path = pool / (digest + ".srvpkg")
@@ -222,19 +228,119 @@ def ca_config(base, origin):
     return config
 
 
-def publish(base, archives, now=None):
+def read_catalog(state):
+    catalog = json.loads((state / "catalog.json").read_bytes())
+    if (not isinstance(catalog, dict) or type(catalog.get("version")) is not int or catalog["version"] < 0
+            or not isinstance(catalog.get("packages"), dict)):
+        raise ValueError("invalid publisher catalog")
+    retired = catalog.get("withdrawn", {})
+    if not isinstance(retired, dict) or retired.keys() & catalog["packages"].keys():
+        raise ValueError("inconsistent withdrawal records")
+    for key, item in retired.items():
+        if (not isinstance(item, dict) or not isinstance(item.get("version"), str)
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", item["version"])
+                or type(item.get("revision")) is not int or item["revision"] < 1):
+            raise ValueError(f"invalid withdrawal record for {key}")
+    for key, entry in catalog["packages"].items():
+        try:
+            target = TargetFile.from_dict(entry["info"].copy(), entry["path"])
+            mirror_check.archive_name(target)
+            if target.custom["id"] != key:
+                raise ValueError("inconsistent publisher catalog")
+            release(target.custom)
+        except (AttributeError, TypeError, KeyError, ValueError) as exc:
+            raise ValueError(f"invalid publisher catalog entry for {key}") from exc
+    return catalog
+
+
+def check_packages(state, pool, targets, staged=None, strict=True, destination=None):
+    manifests = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = Path(tmp) / "package.srvpkg"
+        for target in targets.values():
+            name = mirror_check.archive_name(target)
+            path = pool / name
+            if staged and (staged / name).exists() and not path.exists() and not path.is_symlink():
+                path = staged / name
+            if not path.is_file() or path.is_symlink() or path.stat().st_size != target.length:
+                raise ValueError(f"missing, linked or wrong length archive {name}")
+            data = path.read_bytes()
+            if hashlib.sha256(data).hexdigest() != target.hashes["sha256"]:
+                raise ValueError(f"immutable archive mismatch for {name}")
+            if strict:
+                copy.write_bytes(data)
+                manifest = verified_manifest(state, copy)
+                expected = {k: manifest[k] for k in ("id", "name", "version", "revision")}
+                if target.custom != expected or manifest["id"] in manifests:
+                    raise ValueError(f"catalog identity mismatch for {name}")
+                manifests[manifest["id"]] = manifest
+                if destination is not None:
+                    # Copy the verified bytes. Never hard-link the live pool.
+                    (destination / name).write_bytes(data)
+    if strict:
+        mirror_check.graph(manifests)
+
+
+def check(base, export_tree=None):
+    state, public = base / "private", base / "public"
+    with (state / "publish.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        catalog = read_catalog(state)
+        documents = mirror_check.read_metadata(public / "metadata")
+        targets = mirror_check.verified_targets(documents, (state / "root.json").read_bytes(), catalog)
+        if export_tree is not None:
+            (export_tree / "pool").mkdir()
+            (export_tree / "metadata").mkdir()
+            for name, data in documents.items():
+                (export_tree / "metadata" / (name + ".json")).write_bytes(data)
+        check_packages(state, public / "pool", targets,
+                       destination=export_tree / "pool" if export_tree is not None else None)
+        print(f'Checked generation {catalog["version"]} with {len(targets)} package(s).')
+
+
+def export(base, destination):
+    """Assemble a fresh application-only tree beside the chosen destination."""
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("export destination already exists")
+    if any(destination.resolve().is_relative_to((base / name).resolve()) for name in ("public", "private")):
+        raise ValueError("choose a destination outside the live mirror and publisher state")
+    with tempfile.TemporaryDirectory(dir=destination.parent) as work:
+        tree = Path(work) / "mirror"
+        tree.mkdir()
+        check(base, tree)
+        if destination.exists() or destination.is_symlink():
+            raise ValueError("export destination already exists")
+        tree.rename(destination)
+    print(f"Exported verified application mirror to {destination}")
+
+
+def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=()):
     state, public = base / "private", base / "public"
     pool, metadata = public / "pool", public / "metadata"
-    for directory in (pool, metadata):
-        directory.mkdir(parents=True, exist_ok=True)
-    with (state / "publish.lock").open("a") as lock:
+    with (state / "publish.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=state) as work:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        catalog = json.loads((state / "catalog.json").read_bytes())
+        staged = Path(work)
+        catalog = read_catalog(state)
         version = catalog["version"] + 1
         packages = catalog["packages"]
+        retired = catalog.get("withdrawn", {})
+        if withdraw:
+            strict = True
+            for key in withdraw:
+                if key not in packages:
+                    raise ValueError(f"cannot withdraw unlisted package {key}")
+                item = packages.pop(key)["info"]["custom"]
+                retired[key] = {"version": item["version"], "revision": item["revision"]}
+            catalog["withdrawn"] = retired
         for path in archives:
-            item = import_package(state, pool, path)
+            item = import_package(state, staged, path)
             key = item.custom["id"]
+            if key in withdraw:
+                raise ValueError(f"cannot publish and withdraw {key} together")
+            if key in retired:
+                if release(item.custom) <= release(retired[key]):
+                    raise ValueError(f"require a newer release of withdrawn package {key}")
+                del retired[key]
             previous = packages.get(key)
             if previous and previous["path"] != item.path and release(item.custom) <= release(previous["info"]["custom"]):
                 raise ValueError(f"refusing downgrade or changed release of {key}")
@@ -243,16 +349,33 @@ def publish(base, archives, now=None):
             raise ValueError("the reference catalog supports 1 to 128 package IDs")
         targets = {entry["path"]: TargetFile.from_dict(entry["info"].copy(), entry["path"])
                    for entry in packages.values()}
-        for path, target in targets.items():
-            target.verify_length_and_hashes((public / path).read_bytes())
+        if len(targets) != len(packages):
+            raise ValueError("inconsistent package identities in publisher state")
+        check_packages(state, pool, targets, staged, strict or dry_run)
+        if dry_run:
+            for key in withdraw:
+                print(f"Would withdraw {key}.")
+            for key in sorted(packages):
+                item = packages[key]["info"]["custom"]
+                print(f'{key} {item["version"]}-{item["revision"]}')
+            print(f"Would publish generation {version} with {len(packages)} package(s).")
+            return
         documents = sign_metadata(state, version, targets, now)
+        catalog["version"] = version
+        if strict:
+            mirror_check.verified_targets(dict(documents), (state / "root.json").read_bytes(), catalog)
+        for directory in (pool, metadata):
+            directory.mkdir(parents=True, exist_ok=True)
+        for target in targets.values():
+            name = mirror_check.archive_name(target)
+            if (staged / name).exists() and not (pool / name).exists():
+                os.link(staged / name, pool / name)
         # Reserve this version before exposing it. After interruption a fresh
         # publish can skip a version but must never reuse it for different bytes.
-        catalog["version"] = version
         replace(state / "catalog.json", json.dumps(catalog).encode())
         for name, data in documents:
             replace(metadata / (name + ".json"), data)
-        print(f"Published generation {version} with {len(targets)} package(s) in {public}")
+        print(f"Published generation {version} with {len(packages)} package(s) in {public}")
 
 
 def main():
@@ -267,7 +390,15 @@ def main():
             dependency = command.add_mutually_exclusive_group()
             dependency.add_argument("--standalone", action="store_true", help="bundle the greeting without Hello")
             dependency.add_argument("--hello-revision", type=int, help="pin the required Hello revision")
-    commands.add_parser("publish", help="add signed packages or refresh expiry").add_argument("archives", nargs="*", type=Path)
+    commands.add_parser("check", help="verify published metadata, packages and dependency plans offline")
+    commands.add_parser("export", help="copy verified application mirror to a new directory").add_argument(
+        "destination", type=Path)
+    publication = commands.add_parser("publish", help="add signed packages or refresh expiry")
+    publication.add_argument("--strict", action="store_true", help="verify all packages and fresh install plans")
+    publication.add_argument("--dry-run", action="store_true", help="preview a strict catalog without publishing")
+    publication.add_argument("--withdraw", action="append", default=[], metavar="ID",
+                             help="withdraw an application from the catalog with strict checks (repeatable)")
+    publication.add_argument("archives", nargs="*", type=Path)
     commands.add_parser("ca-init", help="generate independent development CA update roles")
     commands.add_parser("ca-publish", help="sign a complete CA snapshot").add_argument("bundle", type=Path)
     commands.add_parser("ca-config", help="create public OS image policy").add_argument("origin")
@@ -293,7 +424,12 @@ def main():
         build_app(base, args.command, args.revision, hello_revision=getattr(args, "hello_revision", None),
                   standalone=getattr(args, "standalone", False))
     elif args.command == "publish":
-        publish(base, [p.resolve() for p in args.archives])
+        publish(base, [p.resolve() for p in args.archives], strict=args.strict, dry_run=args.dry_run,
+                withdraw=args.withdraw)
+    elif args.command == "export":
+        export(base, args.destination)
+    elif args.command == "check":
+        check(base)
     else:
         handler = partial(SimpleHTTPRequestHandler, directory=str(base / "public"))
         port = args.port if args.port is not None else (8443 if args.https else 8080)
