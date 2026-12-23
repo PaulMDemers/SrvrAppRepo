@@ -183,6 +183,34 @@ configured automatic source in name order. Run `srvpkg auto-update check
 --all` to exercise this pass manually. A failed mirror leaves its cache
 intact and the other checks continue. The command reports partial failure.
 
+### Choose a preferred package source
+
+Use `priority` to read a source's profile setting. Supply a number from 0
+to 999 to change it. The initial value is 500. To prefer the extras
+catalog for a manual install, run
+
+```sh
+srvpkg --source extras priority 650
+srvpkg candidates example.hello
+srvpkg --preferred plan example.hello
+srvpkg --preferred install --repo example.hello
+```
+
+`candidates` verifies the cached catalogs and reports the preferred
+source for one ID. Higher priority wins before release version and
+revision. Equal releases with different archive hashes at the winning
+priority require an explicit source. Identical archives use the first
+source in name order. Priority 0 excludes a catalog from preference
+while keeping it available by name.
+
+Use `--preferred` with `download`, `plan`, `install --repo`, `upgrade ID`
+or `upgrade --plan ID`. The client checks the eligible catalogs for
+each command. An invalid or expired catalog blocks selection. A failed
+download or publisher check stops the command. The chosen source supplies
+all downloads for that plan. Existing holds still apply. Commands without
+a source prefix continue to use `default`. Priorities do not change
+automatic update enrollment.
+
 ### Rotate catalog signing keys
 
 Start with a published catalog that passes strict package and dependency

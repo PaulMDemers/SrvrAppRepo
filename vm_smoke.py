@@ -100,8 +100,10 @@ srvpkg source || exit 1
 srvpkg search Hello || exit 1
 srvpkg download example.hello /fat/repo/hello.srvpkg || exit 1
 srvpkg verify /fat/repo/hello.srvpkg || exit 1
-srvpkg plan example.postcard || exit 1
-srvpkg install --repo example.postcard || exit 1
+srvpkg priority 750 || exit 1
+srvpkg candidates example.postcard || exit 1
+srvpkg --preferred plan example.postcard || exit 1
+srvpkg --preferred install --repo example.postcard || exit 1
 srvpkg list || exit 1
 srvapp run example.postcard -- --check || exit 1
 if srvpkg remove example.hello; then exit 1; fi
@@ -502,8 +504,7 @@ def exercise(base, origin, system, automatic, background, catalog, addons=False)
         policy = repo.ca_config(base, origin)
     disk = system_package_disk(base, origin) if addons else disk_image(base, origin, system, background, catalog)
     iso = system_iso(base, policy) if system else repo.OS / "build/srvros-x86_64.iso"
-    trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
-    boot(base, disk, iso, trust, automatic, background, catalog, addons)
+    boot(base, disk, iso, system, automatic, background, catalog, addons)
 
 
 def live_system(base):
@@ -567,7 +568,8 @@ def live_commands(base, send, phase):
         send("run /usr/bin/srvapp run example.system-hello -- --check", b"exited status=1")
 
 
-def boot(base, disk, iso, trust=None, automatic=False, background=False, catalog=None, addons=False, live=None):
+def boot(base, disk, iso, system=False, automatic=False, background=False, catalog=None, addons=False, live=None):
+    trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
     cmd = ["qemu-system-x86_64", *accel, "-M", "q35", "-m", "512M",
            "-cdrom", str(iso), "-boot", "d",
@@ -633,7 +635,8 @@ def boot(base, disk, iso, trust=None, automatic=False, background=False, catalog
                  b"TLS handshake or certificate verification failed", trust,
                  b"Activated system CA generation 1." if automatic else b"Repository generation 1:",
                  b"Downloaded example.hello", b"Bundle resource: Hello from SrvrOS!", b"Root SHA-256:",
-                 b"Install example.hello 1.0.0-1", b"Installed example.postcard 1.0.0-1",
+                 b"Preferred source: default (priority 750", b"Install example.hello 1.0.0-1",
+                 b"Installed example.postcard 1.0.0-1",
                  b"Postcard from example.hello: Hello from SrvrOS!", b"exact package dependency")
             if automatic:
                 bundle = base / "next.pem"
