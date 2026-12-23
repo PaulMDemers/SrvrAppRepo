@@ -208,8 +208,8 @@ Hello automatically, launches it, rolls back and checks the opt-in state.
 
 Run `make vm-auto-rollback` for a disposable desktop test. The worker updates
 Hello at login. The test removes the new executable in the guest, checks
-that a failed launch restores revision 1, then launches it and reclaims the
-failed generation.
+that a failed launch restores revision 1 and reclaims the failed generation,
+then launches the restored app.
 
 To opt in for a profile, run the following in the guest.
 
@@ -245,7 +245,7 @@ updates for the restored app until you explicitly re-enroll it. Use
 Run `make vm-crash-rollback` to publish a test-only Hello update in a
 disposable mirror. The guest checks that a normal exit of 134 keeps the
 upgrade, then that SIGABRT restores the original Hello. It launches the
-restored release and cleans up the failed generation.
+restored release and checks that no failed generation remains to clean.
 
 ### Recover a coordinated dependency update
 
@@ -366,9 +366,9 @@ only upgrades of already installed packages.
 
 Run `make vm-new-dependency-rollback` for a disposable guest test. It starts
 with standalone Postcard, then installs Hello alongside a signed Postcard
-update that aborts. The guest restores standalone Postcard. A separate
-maintenance pass removes the unused Hello and reclaims both inactive
-generations. The test then launches Postcard again.
+update that aborts. Cleanup reclaims the rejected Postcard release while
+Hello stays installed. The guest then enables removal, removes the unused
+Hello and launches standalone Postcard again.
 
 To enable recovery for the previous example, run
 `srvpkg auto-rollback enable --coordinated --on-crash` before launching
@@ -392,7 +392,7 @@ srvpkg auto-remove enable
 
 When Postcard returns to its standalone release, the launcher immediately
 checks the profile for unused dependencies. The guest verifies that Hello
-is gone before running cleanup. Shared, running, explicitly installed and
+is inactive and two generations await cleanup. Shared, running, explicitly installed and
 update-enrolled dependencies stay active. A failed maintenance pass leaves
 the restored app in place. Retry with `srvpkg auto-remove check`.
 
@@ -443,11 +443,28 @@ srvpkg auto-clean check
 
 This profile setting starts disabled. It works independently of
 `auto-remove` and requires no mirror changes. Successful installs, removals,
-manual rollbacks and automatic update checks trigger cleanup. The launcher
-leaves inactive files for a later cleanup pass. An enabled `auto-remove check`
+manual or automatic rollbacks and automatic update checks trigger cleanup.
+An enabled `auto-remove check`
 also runs cleanup after processing dependencies. Active, rollback and
 running generations are retained. Use `srvpkg auto-clean disable` to
 return to manual cleanup, or `srvpkg clean` for a single pass at any time.
+
+### Verify cleanup after rollback
+
+Run `make vm-rollback-auto-clean` to enable both maintenance settings before
+the Postcard crash. After recovery the guest runs `srvpkg auto-clean plan`
+before any manual maintenance. These tests use the same signed update.
+
+| Guest test | Removal | Cleanup | Expected immediately after recovery |
+| --- | --- | --- | --- |
+| `vm-new-dependency-rollback` | Off | On | Hello stays installed. The rejected Postcard release is gone. |
+| `vm-rollback-auto-remove` | On | Off | Hello is inactive. Two generations await cleanup. |
+| `vm-rollback-auto-clean` | On | On | Hello is inactive. No generations await cleanup. |
+
+Manual rollback retains the displaced release so it can be selected again.
+Launch and crash recovery discard the failed release as a rollback target.
+Cleanup skips a generation while another process is running from it.
+Retry with `srvpkg auto-clean check` after that process exits.
 
 ### Publish an upgrade
 

@@ -587,6 +587,112 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("restored", self.broken_launch())
         self.assertEqual((app / "active").read_text(), previous + "\n\n")
 
+    def test_rollback_cleanup_runs_without_removal(self):
+        app, reader, requests = self.update_with_dependency()
+        current, previous = (app / "active").read_text().splitlines()
+        added = (reader / "active").read_bytes()
+        self.cli("auto-clean", "enable")
+        self.reject_hello_update(app)
+        self.assertFalse((app / current).exists())
+        self.assertTrue((app / previous).is_dir())
+        self.assertEqual((reader / "active").read_bytes(), added)
+        self.assertIn("example.reader", self.cli("auto-remove", "plan"))
+        self.assertIn("Would remove 0 generation(s)", self.cli("auto-clean", "plan"))
+        self.assertEqual(requests, [])
+
+    def test_rollback_cleanup_follows_removal_in_one_pass(self):
+        app, reader, requests = self.update_with_dependency()
+        current, previous = (app / "active").read_text().splitlines()
+        self.cli("auto-remove", "enable")
+        self.cli("auto-clean", "enable")
+        self.reject_hello_update(app)
+        self.assertFalse(reader.exists())
+        self.assertFalse((app / current).exists())
+        self.assertTrue((app / previous).is_dir())
+        self.assertIn("Would remove 0 generation(s)", self.cli("auto-clean", "plan"))
+        self.assertEqual(requests, [])
+
+    def test_rollback_cleanup_skips_damaged_consent(self):
+        app, current, previous, _ = self.upgraded_hello()
+        self.cli("auto-clean", "enable")
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/auto-clean"
+        policy.write_bytes(b"enabled")
+        self.reject_hello_update(app)
+        self.assertTrue(current.exists())
+        self.assertTrue(previous.exists())
+        self.assertIn("Would remove 1 generation(s)", self.cli("auto-clean", "plan"))
+
+    def test_rollback_cleanup_failure_does_not_undo_recovery(self):
+        app, current, previous, _ = self.upgraded_hello()
+        self.cli("auto-clean", "enable")
+        # Exceed the store's bounded directory traversal in the rejected release.
+        deep = current / "deep"
+        deep.joinpath(*(["dir"] * 12)).mkdir(parents=True)
+        self.reject_hello_update(app)
+        self.assertTrue(deep.exists())
+        self.assertTrue(previous.exists())
+        shutil.rmtree(deep)
+        self.assertIn("Removed 1 generation(s)", self.cli("auto-clean", "check"))
+        self.assertFalse(current.exists())
+
+    def test_rollback_cleanup_skips_unsuccessful_recovery(self):
+        app, current, previous, _ = self.upgraded_hello()
+        self.cli("auto-clean", "enable")
+        self.cli("auto-rollback", "enable")
+        stage = app / "p-1-1.app"
+        stage.mkdir()
+        (current / "Contents/manifest.json").unlink()
+        (previous / "Contents/manifest.json").unlink()
+        self.assertNotIn("restored", self.broken_launch())
+        self.assertTrue(stage.exists())
+        self.assertTrue(current.exists())
+        self.assertTrue(previous.exists())
+
+    def test_rollback_cleanup_keeps_running_rejected_generation(self):
+        app, current, previous, _ = self.upgraded_hello()
+        executable = current / "sleep"
+        shutil.copy2("/bin/sleep", executable)
+        self.cli("auto-clean", "enable")
+        with subprocess.Popen([executable, "60"]) as running:
+            try:
+                self.reject_hello_update(app)
+                self.assertIsNone(running.poll())
+                self.assertTrue(current.exists())
+                self.assertIn("Kept 1 in use", self.cli("auto-clean", "plan"))
+            finally:
+                running.terminate()
+        self.assertIn("Removed 1 generation(s)", self.cli("auto-clean", "check"))
+        self.assertFalse(current.exists())
+        self.assertTrue(previous.exists())
+
+    def test_rollback_cleanup_reclaims_crashed_group(self):
+        self.installed_crash_fixture(coordinated=True)
+        self.cli("auto-rollback", "enable", "--coordinated", "--on-crash")
+        self.cli("auto-clean", "enable")
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        apps = [store / name for name in ("example.hello", "example.postcard")]
+        releases = [(app / "active").read_text().splitlines() for app in apps]
+        self.assertEqual(self.run_fixture("--ordinary").returncode, 134)
+        for app, (current, previous) in zip(apps, releases):
+            self.assertTrue((app / current).exists())
+            self.assertTrue((app / previous).exists())
+        self.assertIn("restored", self.run_fixture().stderr)
+        for app, (current, previous) in zip(apps, releases):
+            self.assertFalse((app / current).exists())
+            self.assertTrue((app / previous).exists())
+            self.assertEqual((app / "active").read_text(), previous + "\n\n")
+
+    def test_rollback_cleanup_manual_preserves_both_sides(self):
+        app, current, previous, _ = self.upgraded_hello()
+        unused = app / "p-1-1.app"
+        unused.mkdir()
+        self.cli("auto-clean", "enable")
+        self.cli("rollback", "example.hello")
+        self.assertFalse(unused.exists())
+        self.assertTrue(current.exists())
+        self.assertTrue(previous.exists())
+        self.assertIn("1.0.0-2", self.cli("rollback", "example.hello"))
+
     def test_rollback_removal_is_offline_and_separate_from_cleanup(self):
         app, reader, requests = self.update_with_dependency()
         generation = reader / (reader / "active").read_text().splitlines()[0]
@@ -656,6 +762,7 @@ class RepositoryTest(unittest.TestCase):
         app, reader, _ = self.update_with_dependency()
         self.cli("auto-rollback", "enable", "--coordinated")
         self.cli("auto-remove", "enable")
+        self.cli("auto-clean", "enable")
         current, previous = (app / "active").read_text().splitlines()
         # Stop the per-app marker flush after the group rename commits.
         blocker = app / (".active-" + previous)
@@ -664,9 +771,13 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("restored", self.broken_launch())
         self.assertTrue((app.parent / ".package-group").exists())
         self.assertTrue((reader / "active").exists())
+        self.assertTrue((app / current).exists())
+        self.assertTrue((app / previous).exists())
         self.assertIn("example.hello\t1.0.0-1", self.cli("list"))
         blocker.rmdir()
         self.assertIn("Removed unused dependency example.reader.", self.cli("auto-remove", "check"))
+        self.assertFalse((app / current).exists())
+        self.assertFalse(reader.exists())
         self.assertEqual((app / "active").read_text(), previous + "\n\n")
 
     def test_rollback_removal_sweeps_unused_chain_after_single_rollback(self):
