@@ -129,15 +129,21 @@ srvpkg auto-update enable example.hello || exit 1
             setup += """srvpkg install --repo example.postcard || exit 1
 srvpkg auto-update enable example.postcard || exit 1
 """
-        if catalog in ("missing", "remove"):
+        if catalog in ("missing", "remove", "clean"):
             setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg install --repo example.postcard || exit 1
 srvapp run example.postcard -- --check || exit 1
 srvpkg list || exit 1
 srvpkg auto-update enable example.postcard --install-missing || exit 1
 """
-        if catalog == "remove":
+        if catalog in ("remove", "clean"):
             setup += "srvpkg auto-remove enable || exit 1\n"
+        if catalog == "clean":
+            # Simulate a stage abandoned before its active marker was published.
+            setup += """mkdir -p $XDG_DATA_HOME/srvros/apps/example.postcard/p-1-1.app || exit 1
+srvpkg auto-clean plan || exit 1
+srvpkg auto-clean enable || exit 1
+"""
         setup += "echo catalog-ready\n"
         verify = PROFILE + """srvpkg source || exit 1
 srvpkg search hello || exit 1
@@ -156,20 +162,22 @@ srvpkg auto-update status example.hello || exit 1
 srvpkg auto-update status example.postcard || exit 1
 srvpkg list || exit 1
 """
-        if catalog in ("missing", "remove"):
+        if catalog in ("missing", "remove", "clean"):
             verify += """srvapp run example.postcard -- --check || exit 1
 srvpkg auto-update status example.hello || exit 1
 if srvpkg remove example.hello; then exit 1; fi
 srvpkg rollback example.postcard || exit 1
 srvapp run example.postcard -- --check || exit 1
 """
-            if catalog == "remove":
+            if catalog in ("remove", "clean"):
                 verify += """srvpkg auto-remove check || exit 1
 srvpkg remove example.postcard || exit 1
 srvpkg list || exit 1
 """
             else:
                 verify += "srvpkg remove example.hello || exit 1\n"
+        if catalog == "clean":
+            verify += "srvpkg auto-clean plan || exit 1\n"
         verify += "srvpkg auto-refresh disable || exit 1\necho catalog-ok\n"
         image.add_directory_files("repo", {
             "publisher.hex": (base / "private/publisher.hex").read_bytes(),
@@ -220,28 +228,37 @@ def catalog_refresh(base, send, catalog):
     from desktop_foundation_smoke import QMP
 
     initial = send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"Automatic catalog refresh enabled.")
-    if catalog in ("missing", "remove") and (b"example.hello\t" in initial or b"Postcard from bundle:" not in initial):
+    if catalog in ("missing", "remove", "clean") and (b"example.hello\t" in initial or b"Postcard from bundle:" not in initial):
         raise RuntimeError("expected standalone Postcard without Hello")
+    if catalog == "clean" and b"Would remove 1 generation(s)" not in initial:
+        raise RuntimeError("preview missed interrupted install")
     packages = [repo.hello(base, 2)]
-    if catalog in ("dependencies", "missing", "remove"):
+    if catalog in ("dependencies", "missing", "remove", "clean"):
         packages.append(repo.build_app(base, "postcard", 2, hello_revision=2))
     repo.publish(base, packages)
     qmp = QMP(base / "qmp.sock")
     try:
-        send("run /fat/bin/deskd --profile=/fat/home/repo-test --apps-trace --scale=1",
-             b"deskd: catalog worker result=", b"catalog verified.", b"session: phase=empty",
-             desktop=qmp, timeout=90)
+        login = send("run /fat/bin/deskd --profile=/fat/home/repo-test --apps-trace --scale=1",
+                     b"deskd: catalog worker result=", b"catalog verified.", b"session: phase=empty",
+                     desktop=qmp, timeout=90)
     finally:
         qmp.stream.close()
         qmp.sock.close()
-    if catalog in ("missing", "remove"):
+    if catalog in ("missing", "remove", "clean"):
         outcome = ((b"No unused dependencies.", b"Removed unused dependency example.hello.",
-                    b"No installed profile packages.") if catalog == "remove" else (b"Removed example.hello",))
+                    b"No installed profile packages.") if catalog in ("remove", "clean") else (b"Removed example.hello",))
+        if catalog == "clean":
+            if b"Removed 1 generation(s)" not in login:
+                raise RuntimeError("desktop did not clean interrupted install")
+            outcome += (b"Removed 3 generation(s)", b"Would remove 0 generation(s)")
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
              b"example.postcard\t1.0.0-2", b"Postcard from example.hello: Hello from SrvrOS!",
              b"Automatic updates for example.hello disabled.", b"exact package dependency",
              b"Activated example.postcard 1.0.0-1", b"Postcard from bundle: Greetings from Postcard!",
              *outcome, b"catalog-ok")
+        if catalog == "clean":
+            print("PASS: desktop reclaimed staging, preserved rollback and cleaned removed packages")
+            return
         if catalog == "remove":
             print("PASS: rollback protected Hello until the last dependent was removed")
             return
@@ -363,6 +380,8 @@ if __name__ == "__main__":
                          help="install a new dependency during a desktop upgrade")
     desktop.add_argument("--auto-remove", dest="catalog", action="store_const", const="remove",
                          help="protect a rollback dependency and remove it with the last dependent")
+    desktop.add_argument("--auto-clean", dest="catalog", action="store_const", const="clean",
+                         help="clean inactive generations at login and after dependency removal")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
@@ -371,7 +390,7 @@ if __name__ == "__main__":
         repo.initialize(base)
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
-        if args.catalog in ("missing", "remove"):
+        if args.catalog in ("missing", "remove", "clean"):
             repo.publish(base, [repo.build_app(base, "postcard", 1, standalone=True)])
         else:
             repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])

@@ -318,7 +318,7 @@ srvpkg auto-remove disable
 The preview keeps Hello because the other Postcard release still needs it.
 Removing Postcard also deactivates Hello if nothing else needs it. To keep
 Hello, explicitly run `srvpkg install --repo example.hello` before removing
-Postcard. Use `srvpkg clean` separately to reclaim inactive files.
+Postcard. Use `srvpkg clean` or enable automatic cleanup to reclaim inactive files.
 
 The setting starts disabled per profile. Only new implicit installations
 from a repository plan or `--install-missing` qualify. The client checks
@@ -326,6 +326,30 @@ after a successful `remove` or `auto-update check`, including desktop
 checks. Run `srvpkg auto-remove check` for an immediate local pass while
 enabled. Preview works even with the policy disabled. The mirror needs no
 extra metadata or network request.
+
+### Reclaim inactive package generations
+
+Run `make vm-auto-clean` for a disposable desktop test. The worker cleans an
+interrupted installation at login. Postcard can still roll back and run.
+Removing Postcard with both policies enabled then reclaims both Postcard
+versions and the unused Hello installation.
+
+To try cleanup in a guest profile, preview what it would reclaim, then
+enable it and run a local pass.
+
+```sh
+srvpkg auto-clean status
+srvpkg auto-clean plan
+srvpkg auto-clean enable
+srvpkg auto-clean check
+```
+
+This profile setting starts disabled. It works independently of
+`auto-remove` and requires no mirror changes. Successful installs, removals
+and automatic update checks trigger cleanup. An enabled `auto-remove check`
+also runs cleanup after processing dependencies. Active, rollback and
+running generations are retained. Use `srvpkg auto-clean disable` to
+return to manual cleanup, or `srvpkg clean` for a single pass at any time.
 
 ### Publish an upgrade
 
