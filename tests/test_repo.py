@@ -273,7 +273,7 @@ class RepositoryTest(unittest.TestCase):
         current, previous = (app / "active").read_text().splitlines()
         return app, app / current, app / previous, requests
 
-    def installed_crash_fixture(self):
+    def installed_crash_fixture(self, coordinated=False):
         # The launcher executes this test binary on the host. Use a signed,
         # static native test release instead of executing a guest ELF here.
         if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -281,10 +281,16 @@ class RepositoryTest(unittest.TestCase):
         binary = self.base / "test-release"
         subprocess.run(["cc", "-static", "-no-pie", Path(__file__).with_name("crash_app.c"),
                         "-o", binary], check=True)
-        _, requests = self.installed_mirror()
-        self.cli("auto-refresh", "enable")
-        self.cli("auto-update", "enable", "example.hello")
-        repo.publish(self.base, [repo.build_app(self.base, "hello", 2, executable=binary)])
+        if coordinated:
+            requests = self.enroll_pair()
+        else:
+            _, requests = self.installed_mirror()
+            self.cli("auto-refresh", "enable")
+            self.cli("auto-update", "enable", "example.hello")
+        packages = [repo.build_app(self.base, "hello", 2, executable=binary)]
+        if coordinated:
+            packages.append(repo.build_app(self.base, "postcard", 2, hello_revision=2))
+        repo.publish(self.base, packages)
         self.cli("auto-update", "check")
         requests.clear()
         return requests
@@ -315,8 +321,8 @@ class RepositoryTest(unittest.TestCase):
         self.cli("auto-update", "check")
         self.assertFalse(any(path.startswith("/pool/") for path in requests))
 
-    def crash_while(self, change):
-        self.cli("auto-rollback", "enable", "--on-crash")
+    def crash_while(self, change, *flags):
+        self.cli("auto-rollback", "enable", "--on-crash", *flags)
         command = [repo.OS / "build/tools/srvapp-host", "run", "example.hello", "--", "--wait"]
         with subprocess.Popen(command, env=self.env, cwd=self.base, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as running:
@@ -438,6 +444,148 @@ class RepositoryTest(unittest.TestCase):
         (markers[1].parent / active[1].splitlines()[0] / "Contents/manifest.json").unlink()
         self.assertNotIn("restored", self.broken_launch("example.postcard"))
         self.assertEqual([path.read_text() for path in markers], active)
+
+    def upgraded_pair(self):
+        requests = self.enroll_pair()
+        self.publish_pair(2)
+        self.cli("auto-update", "check")
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        markers = [store / app / "active" for app in ("example.hello", "example.postcard")]
+        return markers, requests
+
+    def test_coordinated_rollback_requires_opt_in_and_suspends_both_updates(self):
+        markers, requests = self.upgraded_pair()
+        releases = [p.read_text().splitlines() for p in markers]
+        (markers[1].parent / releases[1][0] / "Contents/bin/postcard").unlink()
+        self.cli("auto-rollback", "enable", "--on-crash")
+        self.assertIn("Coordinated rollback disabled", self.cli("auto-rollback", "status"))
+        self.assertNotIn("restored", self.broken_launch("example.postcard"))
+        self.assertEqual([p.read_text().splitlines() for p in markers], releases)
+        self.cli("auto-rollback", "enable", "--coordinated")
+        self.assertIn("Coordinated rollback enabled", self.cli("auto-rollback", "status"))
+        requests.clear()
+        self.assertIn("restored", self.broken_launch("example.postcard"))
+        self.assertEqual(requests, [])
+        for path, (_, previous) in zip(markers, releases):
+            self.assertEqual(path.read_text(), previous + "\n\n")
+            self.assertIn("disabled", self.cli("auto-update", "status", path.parent.name))
+            self.cli("rollback", path.parent.name, error="No rollback")
+        self.cli("auto-update", "check")
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+        self.cli("clean")
+        for path, (failed, _) in zip(markers, releases):
+            self.assertFalse((path.parent / failed).exists())
+
+    def test_coordinated_rollback_checks_every_member_before_commit(self):
+        markers, _ = self.upgraded_pair()
+        self.cli("auto-rollback", "enable", "--coordinated")
+        active = [p.read_bytes() for p in markers]
+        current, previous = markers[0].read_text().splitlines()
+        trigger = markers[1].parent / markers[1].read_text().splitlines()[0]
+        (trigger / "Contents/manifest.json").unlink()
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository"
+        for path in (config / "rollback-example.hello",
+                     markers[0].parent / current / ".srvpkg-receipt",
+                     markers[0].parent / previous / ".srvpkg-receipt",
+                     markers[0].parent / previous / "Contents/manifest.json"):
+            with self.subTest(path=path):
+                saved = path.read_bytes()
+                path.write_bytes(b"damaged")
+                self.assertNotIn("restored", self.broken_launch("example.postcard"))
+                self.assertEqual([p.read_bytes() for p in markers], active)
+                path.write_bytes(saved)
+        blocker = markers[0].parent.parent / ".package-group.pending"
+        blocker.mkdir()
+        self.assertNotIn("restored", self.broken_launch("example.postcard"))
+        self.assertEqual([p.read_bytes() for p in markers], active)
+        blocker.rmdir()
+        self.assertIn("restored", self.broken_launch("example.postcard"))
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+
+    def test_coordinated_rollback_protects_new_dependents(self):
+        markers, _ = self.upgraded_pair()
+        self.cli("auto-rollback", "enable", "--coordinated")
+        self.cli("install", self.fixture("reader", [("hello", 2)]))
+        active = [p.read_bytes() for p in markers]
+        trigger = markers[1].parent / markers[1].read_text().splitlines()[0]
+        (trigger / "Contents/manifest.json").unlink()
+        self.assertNotIn("restored", self.broken_launch("example.postcard"))
+        self.assertEqual([p.read_bytes() for p in markers], active)
+
+    def test_coordinated_rollback_skips_first_installations(self):
+        self.allow_missing()
+        self.cli("auto-rollback", "enable", "--coordinated")
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2),
+                                 self.fixture("reader", [])])
+        self.cli("auto-update", "check")
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        markers = [store / app / "active" for app in ("example.hello", "example.reader")]
+        active = [p.read_text() for p in markers]
+        (markers[0].parent / active[0].splitlines()[0] / "Contents/manifest.json").unlink()
+        self.assertNotIn("restored", self.broken_launch())
+        self.assertEqual([p.read_text() for p in markers], active)
+
+    def test_coordinated_rollback_restores_whole_chain_only(self):
+        repo.publish(self.base, [self.fixture("reader", [("postcard", 1)]),
+                                 self.fixture("other", [])])
+        self.enroll_pair()
+        for app in ("example.reader", "example.other"):
+            self.cli("install", "--repo", app)
+            self.cli("auto-update", "enable", app)
+        self.publish_pair(2)
+        repo.publish(self.base, [self.fixture("reader", [("postcard", 2)], revision=2),
+                                 self.fixture("other", [], revision=2)])
+        self.cli("auto-rollback", "enable", "--coordinated")
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 4)
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        (app / (app / "active").read_text().splitlines()[0] / "Contents/manifest.json").unlink()
+        self.assertIn("restored", self.broken_launch())
+        installed = self.cli("list")
+        self.assertEqual(installed.count("1.0.0-1"), 3)
+        self.assertIn("example.other\t1.0.0-2", installed)
+        self.assertIn("enabled", self.cli("auto-update", "status", "example.other"))
+
+    def test_coordinated_rollback_rechecks_consent_after_crash(self):
+        requests = self.installed_crash_fixture(coordinated=True)
+        self.crash_while(lambda: self.cli("auto-rollback", "enable", "--on-crash"),
+                         "--coordinated")
+        self.cli("auto-rollback", "enable", "--coordinated", "--on-crash")
+        self.assertEqual(self.run_fixture("--ordinary").returncode, 134)
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+        result = self.run_fixture()
+        self.assertEqual(result.returncode, 134)
+        self.assertIn("restored previous", result.stderr)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+        self.assertEqual(requests, [])
+
+    def test_coordinated_rollback_respects_replacement_of_another_member(self):
+        self.installed_crash_fixture(coordinated=True)
+        # A standalone Postcard no longer pins Hello. Its manual replacement
+        # while Hello is running must still invalidate the entire transaction.
+        replacement = repo.build_app(self.base, "postcard", 3, standalone=True)
+        self.crash_while(lambda: self.cli("install", replacement), "--coordinated")
+        installed = self.cli("list")
+        self.assertIn("example.hello\t1.0.0-2", installed)
+        self.assertIn("example.postcard\t1.0.0-3", installed)
+
+    def test_coordinated_rollback_finishes_interrupted_restore(self):
+        markers, _ = self.upgraded_pair()
+        # The restore bit keeps the failed generations out of rollback history.
+        record = struct.pack("<I", 0x80000002)
+        restored = []
+        for path in markers:
+            current, previous = path.read_bytes().splitlines()
+            record += struct.pack("64s40s40s", path.parent.name.encode(), previous, current)
+            restored.append(previous + b"\n\n")
+        journal = markers[0].parent.parent / ".package-group"
+        journal.write_bytes(record.ljust(4 + 16 * 144, b"\0"))
+        markers[0].write_bytes(restored[0])
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+        self.cli("clean")
+        self.assertFalse(journal.exists())
+        self.assertEqual([p.read_bytes() for p in markers], restored)
 
     def test_dependency_update_and_group_rollback(self):
         requests = self.enroll_pair()

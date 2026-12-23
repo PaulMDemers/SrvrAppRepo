@@ -120,16 +120,18 @@ cp /fat/repo/portable.json $XDG_CONFIG_HOME/srvros/portable.json || exit 1
 srvpkg update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1
 srvpkg auto-refresh enable || exit 1
 """
-        if catalog in ("updates", "dependencies", "rollback", "crash"):
+        if catalog in ("updates", "dependencies", "rollback", "crash", "coordinated"):
             setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg install --repo example.hello || exit 1
 srvpkg auto-update enable example.hello || exit 1
 """
         if catalog == "crash":
             setup += "srvpkg auto-rollback enable --on-crash || exit 1\nsrvpkg auto-clean enable || exit 1\n"
+        if catalog == "coordinated":
+            setup += "srvpkg auto-rollback enable --coordinated --on-crash || exit 1\nsrvpkg auto-clean enable || exit 1\n"
         if catalog == "rollback":
             setup += "srvpkg auto-rollback enable || exit 1\nsrvpkg auto-clean enable || exit 1\n"
-        if catalog == "dependencies":
+        if catalog in ("dependencies", "coordinated"):
             setup += """srvpkg install --repo example.postcard || exit 1
 srvpkg auto-update enable example.postcard || exit 1
 """
@@ -175,6 +177,14 @@ srvpkg auto-clean check || exit 1
             verify += """srvapp run example.hello -- --check || exit 1
 srvpkg rollback example.hello || exit 1
 srvpkg auto-update status example.hello || exit 1
+"""
+        if catalog == "coordinated":
+            verify += """if srvapp run example.hello; then exit 1; fi
+srvpkg list || exit 1
+srvpkg auto-update status example.hello || exit 1
+srvpkg auto-update status example.postcard || exit 1
+srvapp run example.postcard -- --check || exit 1
+srvpkg auto-clean check || exit 1
 """
         if catalog == "dependencies":
             verify += """srvapp run example.postcard -- --check || exit 1
@@ -254,12 +264,12 @@ def catalog_refresh(base, send, catalog):
         raise RuntimeError("expected standalone Postcard without Hello")
     if catalog == "clean" and b"Would remove 1 generation(s)" not in initial:
         raise RuntimeError("preview missed interrupted install")
-    if catalog == "crash":
+    if catalog in ("crash", "coordinated"):
         executable = repo.OS / "build/srvrapprepo/crash.elf"
         packages = [repo.build_app(base, "hello", 2, executable=executable)]
     else:
         packages = [repo.hello(base, 2)]
-    if catalog in ("dependencies", "missing", "remove", "clean"):
+    if catalog in ("dependencies", "missing", "remove", "clean", "coordinated"):
         packages.append(repo.build_app(base, "postcard", 2, hello_revision=2))
     repo.publish(base, packages)
     qmp = QMP(base / "qmp.sock")
@@ -289,6 +299,14 @@ def catalog_refresh(base, send, catalog):
             print("PASS: rollback protected Hello until the last dependent was removed")
             return
         print("PASS: desktop installed missing Hello with Postcard and rollback restored standalone mode")
+        return
+    if catalog == "coordinated":
+        send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2", b"example.postcard\t1.0.0-2",
+             b"Test release started", b"restored previous release of example.hello after crash",
+             b"example.hello\t1.0.0-1", b"example.postcard\t1.0.0-1",
+             b"Automatic updates for example.hello disabled.", b"Automatic updates for example.postcard disabled.",
+             b"Postcard from example.hello: Hello from SrvrOS!", b"Removed 2 generation(s)", b"catalog-ok")
+        print("PASS: Hello crash restored both pinned packages and retired both failed generations")
         return
     if catalog == "dependencies":
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
@@ -427,6 +445,8 @@ if __name__ == "__main__":
                          help="restore the previous release after a failed managed launch")
     desktop.add_argument("--crash-rollback", dest="catalog", action="store_const", const="crash",
                          help="restore the previous release after a fatal signal in a launched app")
+    desktop.add_argument("--coordinated-rollback", dest="catalog", action="store_const", const="coordinated",
+                         help="recover an exact dependency pair after a fatal signal")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
