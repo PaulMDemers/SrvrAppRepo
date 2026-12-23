@@ -449,13 +449,35 @@ def catalog_refresh(base, send, catalog):
     print("PASS: profile login refreshed only the catalog and logout retired the worker")
 
 
-def exercise(base, origin, system, automatic, background, catalog):
+def system_package_disk(base, origin):
+    # Use a private host trust fixture and a new image. Neither the live store
+    # nor the ordinary development disk participates in this test.
+    key = base / "private/publisher.pub"
+    store = base / "store"
+    disk = base / "system.exfat"
+    client = [sys.executable, repo.HERE / "system_install.py", origin.replace("10.0.2.2", "127.0.0.1"),
+              "--root", base / "private/root.json", "--system-key", key, "--store", store, "example.system-hello"]
+    client.extend(["--ca", base / "private/tls/ca.pem"])
+    subprocess.run(client, check=True)
+    repo.publish(base, [repo.hello(base, 2)])
+    subprocess.run(client, check=True)
+    restored = repo.system_tool(store, key, "rollback")
+    if "example.system-hello\t1.0.0-1" not in restored:
+        raise RuntimeError("system package rollback did not restore the first release")
+    build = repo.OS / "build/userspace"
+    subprocess.run([sys.executable, repo.OS / "tools/mk_exfat_image.py", disk,
+                    f"--system-store={store}", f"--system-key={key}",
+                    *(f"{name}={build}/{name}.elf" for name in ("cat", "sh", "srvapp"))], check=True)
+    return disk
+
+
+def exercise(base, origin, system, automatic, background, catalog, addons=False):
     policy = None
     if automatic:
         repo.initialize_keys(base / "private/ca", repo.ROLES)
         repo.ca_publish(base, base / "private/tls/ca.pem")
         policy = repo.ca_config(base, origin)
-    disk = disk_image(base, origin, system, background, catalog)
+    disk = system_package_disk(base, origin) if addons else disk_image(base, origin, system, background, catalog)
     iso = system_iso(base, policy) if system else repo.OS / "build/srvros-x86_64.iso"
     trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
@@ -502,6 +524,12 @@ def exercise(base, origin, system, automatic, background, catalog):
 
         try:
             send("")
+            if addons:
+                send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 1", b"exited status=0")
+                send("run /usr/bin/srvapp run example.system-hello -- --check",
+                     b"Bundle resource: Hello from SrvrOS!", b"exited status=0")
+                print("PASS: signed system install, upgrade, rollback and launch without a profile")
+                return
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
             if catalog:
                 return catalog_refresh(base, send, catalog)
@@ -535,6 +563,7 @@ def exercise(base, origin, system, automatic, background, catalog):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--system-packages", action="store_true", help="boot a signed system application")
     parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
     parser.add_argument("--auto-ca", action="store_true", help="activate two signed CA generations")
     parser.add_argument("--background-ca", action="store_true", help="check supervised refresh without a profile")
@@ -565,17 +594,21 @@ if __name__ == "__main__":
     desktop.add_argument("--auto-resume", dest="catalog", action="store_const", const="resume",
                          help="skip a rejected release after cleanup and resume at a newer revision")
     args = parser.parse_args()
+    if args.system_packages and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
+        parser.error("system package tests require a separate image")
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
-        repo.initialize(base)
+        repo.initialize(base, system=args.system_packages)
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
-        if args.catalog in STANDALONE_UPDATES:
+        if args.system_packages:
+            repo.publish(base, [repo.hello(base, 1)])
+        elif args.catalog in STANDALONE_UPDATES:
             repo.publish(base, [repo.build_app(base, "postcard", 1, standalone=True)])
         else:
             repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
         with mirror(base) as origin:
             automatic = args.auto_ca or args.background_ca
-            exercise(base, origin, args.system_ca or automatic, automatic, args.background_ca, args.catalog)
+            exercise(base, origin, args.system_ca or automatic, automatic, args.background_ca, args.catalog, args.system_packages)

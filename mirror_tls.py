@@ -24,6 +24,7 @@ def initialize(directory, *, hostname="localhost", addresses=("127.0.0.1", "10.0
     ca = (builder.subject_name(ca_name).public_key(issuer.public_key())
           .serial_number(x509.random_serial_number()).not_valid_after(now + timedelta(days=365))
           .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+          .add_extension(x509.SubjectKeyIdentifier.from_public_key(issuer.public_key()), critical=False)
           .add_extension(x509.KeyUsage(False, False, False, False, False, True, True, False, False),
                          critical=True)
           .sign(issuer, hashes.SHA256()))
@@ -31,6 +32,7 @@ def initialize(directory, *, hostname="localhost", addresses=("127.0.0.1", "10.0
     leaf = (builder.subject_name(leaf_name).public_key(server.public_key())
             .serial_number(x509.random_serial_number()).not_valid_after(now + timedelta(days=days))
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer.public_key()), critical=False)
             .add_extension(x509.SubjectAlternativeName(names), critical=False)
             .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
             .sign(issuer, hashes.SHA256()))
