@@ -238,6 +238,7 @@ srvpkg auto-update status example.hello || exit 1
 srvpkg list || exit 1
 srvpkg auto-update status example.hello || exit 1
 srvapp run example.hello -- --check || exit 1
+srvpkg history example.hello || exit 1
 srvpkg auto-refresh disable || exit 1
 echo resume-ok
 """).encode()
@@ -379,7 +380,9 @@ def catalog_refresh(base, send, catalog):
             repo.publish(base, [repo.hello(base, 3)])
             send("run /fat/bin/sh /fat/repo/resume.sh", b"Updated example.hello 1.0.0-3.",
                  b"example.hello\t1.0.0-3", b"Automatic updates for example.hello enabled.",
-                 b"Bundle resource: Hello from SrvrOS!", b"resume-ok")
+                 b"Bundle resource: Hello from SrvrOS!", b"failed\tlaunch\texample.hello\t1.0.0-2",
+                 b"ok\tauto-rollback\texample.hello\t1.0.0-1", b"ok\tsuspend\texample.hello\t1.0.0-2",
+                 b"ok\tresume\texample.hello\t1.0.0-3", b"resume-ok")
             print("PASS: Hello skipped the rejected release after cleanup and resumed at revision 3")
             return
         print("PASS: ordinary exit retained the upgrade, SIGABRT restored Hello and suspended updates")
