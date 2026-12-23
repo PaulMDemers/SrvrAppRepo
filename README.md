@@ -435,6 +435,28 @@ the rollback release. `check` verifies that active pins match the installed
 versions. All three commands work offline. Run `make vm-dependency-updates`
 to check these results in the guest.
 
+### Upgrade a pinned pair manually
+
+After publishing matching higher revisions, run these commands in a
+profile with both packages installed.
+
+```sh
+srvpkg update
+srvpkg list --upgradable
+srvpkg upgrade --plan example.hello example.postcard
+srvpkg upgrade --group example.hello example.postcard
+srvpkg check
+```
+
+The list is local. The plan downloads and verifies both releases and
+checks the exact pins without installing anything. The upgrade fetches
+the packages again and changes them together, without enrolling them in
+automatic updates. A held package blocks the group. Use
+`srvpkg rollback --group example.hello example.postcard` to restore both
+earlier releases. For a standalone package, use `srvpkg upgrade example.hello`.
+The `vm-dependency-updates` guest exercises the manual upgrade after a
+group rollback.
+
 ### Publish matching dependency upgrades
 
 Start with Hello and Postcard revision 1 installed in the same profile.
