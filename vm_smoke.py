@@ -103,7 +103,10 @@ srvpkg verify /fat/repo/hello.srvpkg || exit 1
 srvpkg priority 750 || exit 1
 srvpkg candidates example.postcard || exit 1
 srvpkg --preferred plan example.postcard || exit 1
-srvpkg --preferred install --repo example.postcard || exit 1
+srvpkg cache example.postcard || exit 1
+srvpkg plan --offline example.postcard || exit 1
+srvpkg install --offline example.postcard || exit 1
+srvpkg cache --clean || exit 1
 srvpkg list || exit 1
 srvapp run example.postcard -- --check || exit 1
 if srvpkg remove example.hello; then exit 1; fi
@@ -636,6 +639,7 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
                  b"Activated system CA generation 1." if automatic else b"Repository generation 1:",
                  b"Downloaded example.hello", b"Bundle resource: Hello from SrvrOS!", b"Root SHA-256:",
                  b"Preferred source: default (priority 750", b"Install example.hello 1.0.0-1",
+                 b"Cached example.postcard", b"Using cached example.hello", b"Removed 2 archive(s)",
                  b"Installed example.postcard 1.0.0-1",
                  b"Postcard from example.hello: Hello from SrvrOS!", b"exact package dependency")
             if automatic:
