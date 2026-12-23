@@ -254,6 +254,101 @@ class RepositoryTest(unittest.TestCase):
         repo.publish(self.base, [hello, postcard])
         return postcard
 
+    def broken_launch(self, selector="example.hello", command="run"):
+        result = subprocess.run([repo.OS / "build/tools/srvapp-host", command, selector],
+                                env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1, result)
+        return result.stderr
+
+    def upgraded_hello(self):
+        _, requests = self.installed_mirror()
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello")
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.cli("auto-update", "check")
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        current, previous = (app / "active").read_text().splitlines()
+        return app, app / current, app / previous, requests
+
+    def test_launch_rollback_requires_consent_and_stops_reinstall(self):
+        self.assertIn("disabled", self.cli("auto-rollback", "status"))
+        app, current, previous, requests = self.upgraded_hello()
+        (current / "Contents/bin/hello").unlink()
+        active = (app / "active").read_bytes()
+        self.assertNotIn("restored", self.broken_launch())
+        self.cli("auto-rollback", "enable")
+        self.assertIn("enabled", self.cli("auto-rollback", "status"))
+        self.assertNotIn("restored", self.broken_launch(command="inspect"))
+        self.assertNotIn("restored", self.broken_launch(current))
+        self.cli("auto-rollback", "disable")
+        self.assertNotIn("restored", self.broken_launch())
+        self.assertEqual((app / "active").read_bytes(), active)
+        self.cli("auto-rollback", "enable")
+        requests.clear()
+        self.assertIn("restored previous release of example.hello", self.broken_launch())
+        self.assertEqual(requests, [])
+        self.assertEqual((app / "active").read_text(), previous.name + "\n\n")
+        self.assertIn("disabled", self.cli("auto-update", "status", "example.hello"))
+        self.cli("auto-update", "check")
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.cli("rollback", "example.hello", error="No rollback")
+        self.cli("clean")
+        self.assertFalse(current.exists())
+        self.assertTrue(previous.exists())
+
+    def test_launch_rollback_ignores_manual_replacement(self):
+        self.cli("auto-rollback", "enable")
+        app, _, _, _ = self.upgraded_hello()
+        self.cli("install", repo.hello(self.base, 3))
+        active = (app / "active").read_text()
+        (app / active.splitlines()[0] / "Contents/manifest.json").unlink()
+        self.assertNotIn("restored", self.broken_launch())
+        self.assertEqual((app / "active").read_text(), active)
+
+    def test_launch_rollback_checks_records_and_defers_to_writers(self):
+        self.cli("auto-rollback", "enable")
+        app, current, previous, _ = self.upgraded_hello()
+        (current / "Contents/manifest.json").unlink()
+        active = (app / "active").read_bytes()
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository"
+        for path in (config / "auto-rollback", config / "rollback-example.hello",
+                     current / ".srvpkg-receipt", previous / ".srvpkg-receipt",
+                     previous / "Contents/manifest.json"):
+            with self.subTest(path=path):
+                saved = path.read_bytes()
+                path.write_bytes(b"damaged")
+                self.assertNotIn("restored", self.broken_launch())
+                self.assertEqual((app / "active").read_bytes(), active)
+                path.write_bytes(saved)
+        for path, mode in ((config / "lock", fcntl.LOCK_EX), (app.parent / ".install-lock", fcntl.LOCK_SH)):
+            with path.open("r+b") as handle:
+                fcntl.lockf(handle, mode)
+                self.assertNotIn("restored", self.broken_launch())
+                self.assertEqual((app / "active").read_bytes(), active)
+        self.assertIn("restored", self.broken_launch())
+
+    def test_launch_rollback_protects_new_dependents(self):
+        self.cli("auto-rollback", "enable")
+        app, current, _, _ = self.upgraded_hello()
+        self.cli("install", repo.build_app(self.base, "postcard", 1, hello_revision=2))
+        active = (app / "active").read_bytes()
+        (current / "Contents/bin/hello").unlink()
+        self.assertNotIn("restored", self.broken_launch())
+        self.assertEqual((app / "active").read_bytes(), active)
+
+    def test_launch_rollback_leaves_coordinated_updates_together(self):
+        self.enroll_pair()
+        self.cli("auto-rollback", "enable")
+        self.publish_pair(2)
+        self.cli("auto-update", "check")
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        markers = [store / app / "active" for app in ("example.hello", "example.postcard")]
+        active = [path.read_text() for path in markers]
+        (markers[1].parent / active[1].splitlines()[0] / "Contents/manifest.json").unlink()
+        self.assertNotIn("restored", self.broken_launch("example.postcard"))
+        self.assertEqual([path.read_text() for path in markers], active)
+
     def test_dependency_update_and_group_rollback(self):
         requests = self.enroll_pair()
         self.publish_pair(2)

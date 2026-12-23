@@ -120,11 +120,13 @@ cp /fat/repo/portable.json $XDG_CONFIG_HOME/srvros/portable.json || exit 1
 srvpkg update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1
 srvpkg auto-refresh enable || exit 1
 """
-        if catalog in ("updates", "dependencies"):
+        if catalog in ("updates", "dependencies", "rollback"):
             setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg install --repo example.hello || exit 1
 srvpkg auto-update enable example.hello || exit 1
 """
+        if catalog == "rollback":
+            setup += "srvpkg auto-rollback enable || exit 1\nsrvpkg auto-clean enable || exit 1\n"
         if catalog == "dependencies":
             setup += """srvpkg install --repo example.postcard || exit 1
 srvpkg auto-update enable example.postcard || exit 1
@@ -148,6 +150,17 @@ srvpkg auto-clean enable || exit 1
         verify = PROFILE + """srvpkg source || exit 1
 srvpkg search hello || exit 1
 srvpkg list || exit 1
+"""
+        if catalog == "rollback":
+            # Damage only the freshly upgraded entry in the disposable profile.
+            verify += """app=$XDG_DATA_HOME/srvros/apps/example.hello
+generation=$(head -n 1 $app/active)
+rm $app/$generation/Contents/bin/hello || exit 1
+if srvapp run example.hello -- --check; then exit 1; fi
+srvpkg list || exit 1
+srvpkg auto-update status example.hello || exit 1
+srvapp run example.hello -- --check || exit 1
+srvpkg auto-clean check || exit 1
 """
         if catalog == "updates":
             verify += """srvapp run example.hello -- --check || exit 1
@@ -272,6 +285,13 @@ def catalog_refresh(base, send, catalog):
              b"Automatic updates for example.postcard disabled.", b"catalog-ok")
         print("PASS: desktop upgraded Hello and Postcard together and group rollback restored both")
         return
+    if catalog == "rollback":
+        send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
+             b"restored previous release of example.hello", b"example.hello\t1.0.0-1",
+             b"Automatic updates for example.hello disabled.", b"Bundle resource: Hello from SrvrOS!",
+             b"Removed 1 generation(s)", b"catalog-ok")
+        print("PASS: failed launch restored Hello, suspended updates and allowed cleanup")
+        return
     if catalog == "updates":
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
              b"Bundle resource: Hello from SrvrOS!", b"Activated example.hello 1.0.0-1",
@@ -382,6 +402,8 @@ if __name__ == "__main__":
                          help="protect a rollback dependency and remove it with the last dependent")
     desktop.add_argument("--auto-clean", dest="catalog", action="store_const", const="clean",
                          help="clean inactive generations at login and after dependency removal")
+    desktop.add_argument("--auto-rollback", dest="catalog", action="store_const", const="rollback",
+                         help="restore the previous release after a failed managed launch")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
