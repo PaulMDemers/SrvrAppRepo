@@ -158,6 +158,27 @@ srvapp run example.hello -- --check
 `download` is optional and requires a new output path. Installation by ID
 fetches the package directly. The expected greeting is `Hello from SrvrOS!`.
 
+### Browse and update in Packages
+
+Once the profile trusts the publisher and has a verified catalog, open
+**Packages** in desktop Search or run `srvpkg browse`. Search for an
+application by name or ID and choose **Review**. The review lists every
+archive to install, including dependencies, and the verified publisher.
+Select a row to inspect its signing-key fingerprint. Use **Back** to
+cancel or **Install** to confirm.
+
+Choose **Refresh** or press F5 after publishing a new release. Use
+**Updates** to filter the list, then review and confirm the update.
+**Next source** switches between configured catalogs. The window acts
+on the selected profile source. System packages use the administrator
+commands below.
+
+Run `make vm-package-browser` to exercise desktop Search, source switching,
+dependency review, cancellation, installation, refresh, filtering,
+upgrade and application launch on a disposable disk. The test saves
+screenshots as `build/packages-*.ppm`. Host tests also change the catalog,
+installed dependencies and holds while a review is open.
+
 ### Use several sources
 
 Keep a separate root, TLS setting, catalog and rollback floor per source.

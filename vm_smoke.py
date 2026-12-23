@@ -174,6 +174,9 @@ srvpkg auto-update enable example.postcard --install-missing || exit 1
 srvpkg auto-clean plan || exit 1
 srvpkg auto-clean enable || exit 1
 """
+        if catalog == "browser":
+            setup = setup.replace("srvpkg auto-refresh enable", "srvpkg trust /fat/repo/publisher.hex Reference")
+            setup += f"srvpkg --source extras update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1\n"
         if catalog == "refresh":
             setup = setup.replace("srvpkg ", "srvpkg --source extras ")
         setup += "echo catalog-ready\n"
@@ -294,6 +297,11 @@ echo resume-ok
         else:
             verify += "srvpkg auto-refresh disable || exit 1\n"
         verify += "echo catalog-ok\n"
+        if catalog == "browser":
+            verify = PROFILE + """srvpkg list || exit 1
+srvapp run example.hello -- --check || exit 1
+echo browser-launch-ok
+"""
         image.add_directory_files("repo", {
             "publisher.hex": (base / "private/publisher.hex").read_bytes(),
             "profile.id": b"srvros-profile-v1\n12345678-1234-4234-8234-123456789abc\n",
@@ -337,6 +345,105 @@ def scheduled_refresh(timestamp, original, send):
     send("run /fat/bin/sh /fat/repo/disable.sh", b"ca-refresh config ok", b"ca-refresh disabled")
     wait_for_log("svscan.log", b"ca-refresh disabled stop")
     print("PASS: supervised CA retry, activation, six-hour schedule and disable without a profile")
+
+
+def package_browser(base, send):
+    """Use real desktop search, keyboard focus and the public Packages UI."""
+    from desktop_foundation_smoke import QMP
+
+    send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"exited status=0")
+    qmp = QMP(base / "qmp.sock")
+
+    def shortcut(keys):
+        qmp.call("human-monitor-command", {"command-line": f"sendkey {keys}"})
+        time.sleep(.3)
+
+    def type_text(text):
+        for char in text:
+            qmp.key("spc" if char == " " else char)
+
+    def shot(name):
+        time.sleep(.5)
+        path = repo.HERE / f"build/packages-{name}.ppm"
+        qmp.call("screendump", {"filename": str(path)})
+
+    def steps():
+        yield b"deskd: commit"
+        time.sleep(.8)
+        shortcut("meta_l-spc")
+        yield b"launcher opened"
+        type_text("packages")
+        qmp.key("ret")
+        yield b"browser ready source=default generation=1 updates=0"
+        shot("catalog")
+        for name in ("extras", "default"):
+            time.sleep(.4)
+            qmp.key("tab", shift=True)
+            qmp.key("ret")
+            yield f"browser ready source={name} generation=1 updates=0".encode()
+        time.sleep(.4)
+        type_text("postcard")
+        qmp.key("ret")
+        yield b"browser reviewed example.postcard packages=2"
+        shot("dependencies")
+        qmp.key("esc")
+        time.sleep(.3)
+        shortcut("ctrl-a")
+        type_text("hello")
+        qmp.key("ret")
+        yield b"browser reviewed example.hello packages=1"
+        time.sleep(.4)
+        qmp.key("tab")
+        qmp.key("ret")
+        yield b"browser applied source=default generation=1 updates=0"
+        repo.publish(base, [repo.hello(base, 2), repo.build_app(base, "postcard", 2, hello_revision=2)])
+        qmp.key("f5")
+        yield b"browser ready source=default generation=2 updates=1"
+        time.sleep(.4)
+        shortcut("ctrl-a")
+        qmp.key("backspace")
+        for _ in range(3):
+            qmp.key("tab", shift=True)
+        qmp.key("ret")
+        yield b"browser filter updates=1 visible=1"
+        shot("updates")
+        qmp.key("ret")
+        yield b"browser reviewed example.hello packages=1"
+        shot("review")
+        qmp.key("tab")
+        qmp.key("ret")
+        yield b"browser applied source=default generation=2 updates=0"
+        time.sleep(.5)
+        qmp.key("esc")
+        time.sleep(.6)
+        for key in ("f10", "end", "ret"):
+            shortcut(key)
+
+    actions = steps()
+    waiting, offset, started = next(actions), 0, time.monotonic()
+
+    def drive(output):
+        nonlocal waiting, offset, started
+        if not waiting:
+            return
+        if b"srvpkg: browser error" in output[offset:] or time.monotonic() - started > 95:
+            shot("failure")
+            raise RuntimeError(f"Packages desktop stopped before {waiting!r}")
+        if waiting in output[offset:]:
+            offset = len(output)
+            waiting = next(actions, None)
+            started = time.monotonic()
+
+    try:
+        send("run /fat/bin/deskd --profile=/fat/home/repo-test --apps-trace --scale=1",
+             b"browser applied source=default generation=2 updates=0", b"session: phase=empty",
+             drive=drive, timeout=360)
+    finally:
+        qmp.stream.close()
+        qmp.sock.close()
+    send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
+         b"Bundle resource: Hello from SrvrOS!", b"browser-launch-ok")
+    print("PASS: desktop Packages search, dependency review, cancellation, install, refresh, update and launch")
 
 
 def catalog_refresh(base, send, catalog):
@@ -590,7 +697,7 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
         original = timestamp.read_bytes()
         timestamp.unlink()
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as vm:
-        def send(command, *markers, timeout=240, desktop=None):
+        def send(command, *markers, timeout=240, desktop=None, drive=None):
             if command:
                 vm.stdin.write(command.encode() + b"\n")
             output = bytearray()
@@ -598,6 +705,8 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
             while b"\nsrv> " not in output:
                 if time.monotonic() >= until:
                     raise RuntimeError(f"timeout after {command!r}")
+                if drive:
+                    drive(output)
                 if select.select([vm.stdout], [], [], 1)[0]:
                     data = vm.stdout.read(16384)
                     if not data:
@@ -630,6 +739,8 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
                 print("PASS: system install, upgrade, rollback and shared launch with and without profiles")
                 return
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
+            if catalog == "browser":
+                return package_browser(base, send)
             if catalog:
                 return catalog_refresh(base, send, catalog)
             if background:
@@ -672,6 +783,8 @@ if __name__ == "__main__":
     parser.add_argument("--auto-ca", action="store_true", help="activate two signed CA generations")
     parser.add_argument("--background-ca", action="store_true", help="check supervised refresh without a profile")
     desktop = parser.add_mutually_exclusive_group()
+    desktop.add_argument("--package-browser", dest="catalog", action="store_const", const="browser",
+                         help="install and update an app from the graphical Packages window")
     desktop.add_argument("--catalog", action="store_const", const="refresh", help="check desktop catalog refresh")
     desktop.add_argument("--app-updates", dest="catalog", action="store_const", const="updates",
                          help="check automatic app upgrades at desktop login")
