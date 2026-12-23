@@ -248,8 +248,7 @@ def ca_publish(base, bundle, now=None):
         print(f"Published CA generation {version} with {stats['x509']} roots, SHA256 {digest}")
 
 
-def ca_config(base, origin):
-    """Provision this origin and trust root through the OS image only."""
+def validate_https_origin(origin):
     match = re.fullmatch(r"https://([A-Za-z0-9.-]{1,253})(?::([0-9]{1,5}))?", origin)
     if not match or not 1 <= int(match[2] or "443") <= 65535:
         raise ValueError("expected an HTTPS origin without a path")
@@ -258,6 +257,28 @@ def ca_config(base, origin):
     elif not all(0 < len(label) <= 63 and not label.startswith("-") and not label.endswith("-")
                  for label in match[1].split(".")):
         raise ValueError("expected an ASCII DNS name")
+
+
+def system_config(base, origin):
+    """Pin an independently verified system mirror generation in an OS image."""
+    validate_https_origin(origin)
+    state = base / "private"
+    with (state / "publish.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        catalog = read_catalog(state)
+        if catalog.get("scope") != "system" or not catalog["version"]:
+            raise ValueError("publish a system mirror before creating the system policy")
+        check(base)
+        root = role_directory(state, catalog.get("root_version", 1)) / "root.json"
+        config = state / "srvpkg-system.conf"
+        replace(config, f"{origin}\n{catalog['version']}\n".encode() + root.read_bytes())
+    print(config, "SHA256", hashlib.sha256(config.read_bytes()).hexdigest())
+    return config
+
+
+def ca_config(base, origin):
+    """Provision this origin and trust root through the OS image only."""
+    validate_https_origin(origin)
     state = base / "private/ca"
     published = base / "public/trust/metadata/timestamp.json"
     floor = Metadata.from_bytes(published.read_bytes()).signed.version
@@ -481,6 +502,7 @@ def main():
     publication.add_argument("archives", nargs="*", type=Path)
     commands.add_parser("ca-init", help="generate independent development CA update roles")
     commands.add_parser("ca-publish", help="sign a complete CA snapshot").add_argument("bundle", type=Path)
+    commands.add_parser("system-config", help="pin a published HTTPS system catalog for a boot image").add_argument("origin")
     commands.add_parser("ca-config", help="create public OS image policy").add_argument("origin")
     commands.add_parser("tls-init", help="generate a development certificate for localhost and QEMU")
     serve = commands.add_parser("serve", help="serve the public tree on loopback")
@@ -496,6 +518,8 @@ def main():
         initialize_keys(base / "private/ca", ROLES)
     elif args.command == "ca-publish":
         ca_publish(base, args.bundle)
+    elif args.command == "system-config":
+        system_config(base, args.origin)
     elif args.command == "ca-config":
         ca_config(base, args.origin)
     elif args.command == "tls-init":

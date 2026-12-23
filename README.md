@@ -904,6 +904,38 @@ interrupted, run `srvpkg system recover` before resuming use. See the
 [SrvrOS live installation guide](https://github.com/PaulMDemers/SrvrOS/blob/main/docs/software-packages.md#live-system-installation)
 for ownership, storage limits and recovery.
 
+### Live installation over HTTPS
+
+After publishing the system mirror, generate the guest policy on the
+publisher. Use the origin reachable from the guest. For QEMU user
+networking the host loopback server is available at `10.0.2.2`.
+
+```sh
+.venv/bin/python repo.py --base build/system system-config https://10.0.2.2:9443
+```
+
+Transfer `build/system/private/srvpkg-system.conf` through the image
+builder's trusted channel as `initramfs/etc/srvpkg-system.conf`, alongside
+the public publisher pin. Verify the policy fingerprint. The policy pins
+the HTTPS origin, minimum generation and current TUF root. Keep it stable
+for the lifetime of the guest disk. Trust the server's certificate through
+the guest system CA bundle. In the connected administrative shell run
+
+```sh
+srvpkg system update
+srvpkg system search Hello
+srvpkg system plan --repo example.system-hello
+srvpkg system install --repo example.system-hello
+srvpkg system upgrade --plan
+srvpkg system upgrade
+```
+
+The client resolves dependencies from that system catalog. A plan
+downloads and verifies archives without installing them. Follow publisher
+root changes with `srvpkg system rotate-root VERSION`. Run
+`make vm-live-repository` for a complete test with a throwaway TLS CA,
+a signed root change and a rollback to a launchable app.
+
 ## Scope
 
 This is a local development mirror. The native client supports one pinned
