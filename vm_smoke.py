@@ -805,7 +805,10 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
                 repo.ca_publish(base, bundle)
             if not system:
                 repo.publish(base, [], rotate=True)
-            repo.publish(base, [repo.hello(base, 2)])
+            releases = [repo.hello(base, 2)]
+            if "delegated" in repo.read_catalog(base / "private"):
+                releases.append(repo.build_app(base, "postcard", 2, hello_revision=2))
+            repo.publish(base, releases)
             send("run /fat/bin/sh /fat/repo/second.sh", b"repository-rollback-ok", b"example.hello\t1.0.0-2",
                  b"Activated system CA generation 2." if automatic else b"Repository generation 2:" if system else b"Root version: 2",
                  b"Activated example.hello 1.0.0-1", b"Bundle resource: Hello from SrvrOS!")
@@ -821,6 +824,7 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     system_tests = parser.add_mutually_exclusive_group()
+    system_tests.add_argument("--delegations", action="store_true", help="resolve a delegated profile dependency")
     system_tests.add_argument("--live-repository", action="store_true", help="install live system packages over HTTPS")
     system_tests.add_argument("--power-recovery", action="store_true", help="kill QEMU across live catalog publication")
     system_tests.add_argument("--live-system", action="store_true", help="install system packages on a running guest")
@@ -858,7 +862,7 @@ if __name__ == "__main__":
                          help="skip a rejected release after cleanup and resume at a newer revision")
     args = parser.parse_args()
     addons = args.system_packages or args.live_system or args.live_repository or args.power_recovery
-    if addons and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
+    if (addons or args.delegations) and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
         parser.error("system package tests require a separate image")
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
@@ -879,7 +883,8 @@ if __name__ == "__main__":
         elif args.catalog in STANDALONE_UPDATES:
             repo.publish(base, [repo.build_app(base, "postcard", 1, standalone=True)])
         else:
-            repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
+            repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)],
+                         delegate=["example.hello"] if args.delegations else [])
         with mirror(base) as origin:
             automatic = args.auto_ca or args.background_ca
             exercise(base, origin, args.system_ca or automatic, automatic, args.background_ca, args.catalog, args.system_packages)

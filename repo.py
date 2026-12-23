@@ -23,7 +23,7 @@ import mirror_tls
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from securesystemslib.signer import CryptoSigner
-from tuf.api.metadata import Metadata, MetaFile, Root, Snapshot, TargetFile, Targets, Timestamp
+from tuf.api.metadata import DelegatedRole, Delegations, Metadata, MetaFile, Root, Snapshot, TargetFile, Targets, Timestamp
 from tuf.api.serialization.json import JSONSerializer
 
 HERE = Path(__file__).resolve().parent
@@ -44,22 +44,27 @@ def role_signer(state, role):
     return CryptoSigner(serialization.load_pem_private_key(key, password=None))
 
 
-def signed(role, state):
-    signer = role_signer(state, role.type)
+def signed(role, state, name=None):
+    signer = role_signer(state, name or role.type)
     metadata = Metadata(role)
     metadata.sign(signer)
     return metadata.to_bytes(SERIALIZER)
+
+
+def generate_key(state, name):
+    key = Ed25519PrivateKey.generate()
+    with (state / (name + ".pem")).open("xb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                       serialization.NoEncryption()))
+    return key
 
 
 def initialize_keys(state, roles, version=1, previous=None):
     state.mkdir(mode=0o700, parents=True)
     root = Root(version=version, consistent_snapshot=False, expires=datetime.now(timezone.utc) + timedelta(days=365))
     for name in roles:
-        key = Ed25519PrivateKey.generate()
-        with (state / (name + ".pem")).open("xb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                           serialization.NoEncryption()))
+        key = generate_key(state, name)
         if name == "publisher":
             (state / "publisher.hex").write_text(key.public_key().public_bytes_raw().hex() + "\n")
             (state / "publisher.pub").write_bytes(key.public_key().public_bytes(
@@ -196,20 +201,30 @@ def import_package(state, pool, filename, scope="profile"):
     return target
 
 
-def sign_metadata(state, version, targets, now):
+def sign_metadata(state, version, targets, now, delegated=None):
     now = now or datetime.now(timezone.utc)
     root = (state / "root.json").read_bytes()
     pinned = Metadata.from_bytes(root).signed
     if pinned.is_expired(now):
         raise ValueError("development root expired")
-    index = signed(Targets(version, expires=now + timedelta(days=30), targets=targets), state)
-    if len(index) > 65536:
-        raise ValueError("catalog exceeds the native 64 KiB limit")
-    snapshot = signed(Snapshot(version, expires=now + timedelta(days=7),
-                               meta={"targets.json": MetaFile.from_data(version, index, ["sha256"])}), state)
+    expiry = now + timedelta(days=30)
+    indexes = {}
+    delegations = None
+    if delegated is not None:
+        key = role_signer(state, "extras").public_key
+        child = {path: item for path, item in targets.items() if item.custom["id"] in delegated}
+        targets = {path: item for path, item in targets.items() if path not in child}
+        role = DelegatedRole("extras", [key.keyid], 1, True, paths=sorted(child))
+        delegations = Delegations({key.keyid: key}, {"extras": role})
+        indexes["extras"] = signed(Targets(version, expires=expiry, targets=child), state, "extras")
+    indexes["targets"] = signed(Targets(version, expires=expiry, targets=targets, delegations=delegations), state)
+    if any(len(data) > 65536 for data in indexes.values()):
+        raise ValueError("catalog exceeds the native 64 KiB limit per index")
+    links = {name + ".json": MetaFile.from_data(version, data, ["sha256"]) for name, data in indexes.items()}
+    snapshot = signed(Snapshot(version, expires=now + timedelta(days=7), meta=links), state)
     timestamp = signed(Timestamp(version, expires=now + timedelta(days=1),
                                  snapshot_meta=MetaFile.from_data(version, snapshot, ["sha256"])), state)
-    return ((f"{pinned.version}.root", root), ("targets", index), ("snapshot", snapshot), ("timestamp", timestamp))
+    return ((f"{pinned.version}.root", root), *indexes.items(), ("snapshot", snapshot), ("timestamp", timestamp))
 
 
 def ca_publish(base, bundle, now=None):
@@ -301,6 +316,12 @@ def read_catalog(state):
     retired = catalog.get("withdrawn", {})
     if not isinstance(retired, dict) or retired.keys() & catalog["packages"].keys():
         raise ValueError("inconsistent withdrawal records")
+    if "delegated" in catalog:
+        ids = catalog["delegated"]
+        if (catalog.get("scope", "profile") != "profile" or not isinstance(ids, list)
+                or any(not isinstance(key, str) for key in ids) or ids != sorted(set(ids))
+                or set(ids) - catalog["packages"].keys() - retired.keys()):
+            raise ValueError("invalid delegated package assignments")
     for key, item in retired.items():
         if (not isinstance(item, dict) or not isinstance(item.get("version"), str)
                 or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", item["version"])
@@ -354,7 +375,7 @@ def check(base, export_tree=None):
         fcntl.flock(lock, fcntl.LOCK_SH)
         catalog = read_catalog(state)
         current = catalog.get("root_version", 1)
-        documents = mirror_check.read_metadata(public / "metadata", current)
+        documents = mirror_check.read_metadata(public / "metadata", current, "delegated" in catalog)
         for v in range(1, current + 1):
             if documents[f"{v}.root"] != (role_directory(state, v) / "root.json").read_bytes():
                 raise ValueError("public root differs from publisher state")
@@ -385,7 +406,8 @@ def export(base, destination):
     print(f"Exported verified application mirror to {destination}")
 
 
-def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(), rotate=False):
+def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(), rotate=False,
+            delegate=(), reclaim=()):
     state, public = base / "private", base / "public"
     pool, metadata = public / "pool", public / "metadata"
     with (state / "publish.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=state) as work:
@@ -394,6 +416,8 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
         catalog = read_catalog(state)
         version = catalog["version"] + 1
         scope = catalog.get("scope", "profile")
+        if (delegate or reclaim) and (rotate or scope == "system"):
+            raise ValueError("change delegations separately on a profile mirror")
         if scope == "system":
             strict = True
         current = catalog.get("root_version", 1)
@@ -427,6 +451,14 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
             packages[key] = {"path": item.path, "info": item.to_dict()}
         if not 1 <= len(packages) <= 128:
             raise ValueError("the reference catalog supports 1 to 128 package IDs")
+        first_delegation = "delegated" not in catalog
+        if delegate or reclaim or not first_delegation:
+            assigned = set(catalog.get("delegated", []))
+            if (set(delegate) & set(reclaim) or set(delegate) - packages.keys()
+                    or set(reclaim) - assigned):
+                raise ValueError("invalid delegation or reclaim request")
+            catalog["delegated"] = sorted((assigned | set(delegate)) - set(reclaim))
+            strict = True
         targets = {entry["path"]: TargetFile.from_dict(entry["info"].copy(), entry["path"])
                    for entry in packages.values()}
         if len(targets) != len(packages):
@@ -437,7 +469,8 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
                 print(f"Would withdraw {key}.")
             for key in sorted(packages):
                 item = packages[key]["info"]["custom"]
-                print(f'{key} {item["version"]}-{item["revision"]}')
+                suffix = " (extras)" if key in catalog.get("delegated", ()) else ""
+                print(f'{key} {item["version"]}-{item["revision"]}{suffix}')
             print(f"Would publish generation {version} with {len(packages)} package(s).")
             return
         # Stage the complete replacement before reserving the new generation.
@@ -450,7 +483,9 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
             catalog["root_version"] = current
         history = [(f"{v}.root", (role_directory(state, v) / "root.json").read_bytes())
                    for v in range(1, current)]
-        documents = [*history, *sign_metadata(keys, version, targets, now)]
+        if "delegated" in catalog and (rotate or first_delegation) and not (keys / "extras.pem").exists():
+            generate_key(keys, "extras")
+        documents = [*history, *sign_metadata(keys, version, targets, now, catalog.get("delegated"))]
         catalog["version"] = version
         if strict or current > 1:
             mirror_check.verified_targets(dict(documents), (state / "root.json").read_bytes(), catalog)
@@ -497,6 +532,10 @@ def main():
     publication = commands.add_parser("publish", help="add signed packages or refresh expiry")
     publication.add_argument("--strict", action="store_true", help="verify all packages and fresh install plans")
     publication.add_argument("--dry-run", action="store_true", help="preview a strict catalog without publishing")
+    publication.add_argument("--delegate", action="append", default=[], metavar="ID",
+                             help="assign a profile package to the extras signing role (repeatable)")
+    publication.add_argument("--reclaim", action="append", default=[], metavar="ID",
+                             help="return a delegated ID to the top-level targets role (repeatable)")
     publication.add_argument("--withdraw", action="append", default=[], metavar="ID",
                              help="withdraw an application from the catalog with strict checks (repeatable)")
     publication.add_argument("archives", nargs="*", type=Path)
@@ -531,7 +570,7 @@ def main():
                   hello_before=getattr(args, "hello_before", None), standalone=getattr(args, "standalone", False))
     elif args.command == "publish":
         publish(base, [p.resolve() for p in args.archives], strict=args.strict, dry_run=args.dry_run,
-                withdraw=args.withdraw)
+                withdraw=args.withdraw, delegate=args.delegate, reclaim=args.reclaim)
     elif args.command == "export":
         export(base, args.destination)
     elif args.command == "check":

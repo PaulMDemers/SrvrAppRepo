@@ -70,6 +70,35 @@ The checks cover the application catalog, excluding the separate CA mirror
 and unreferenced pool files. Plain `publish` still allows deliberately
 incomplete dependency sets for development fixtures.
 
+### Delegate profile packages
+
+With an updated SrvrOS client, a profile mirror can use a separate TUF
+targets role for selected IDs. For example, delegate Hello while keeping
+Postcard in the parent catalog.
+
+```sh
+.venv/bin/python repo.py publish --dry-run --delegate example.hello
+.venv/bin/python repo.py publish --delegate example.hello
+.venv/bin/python repo.py check
+```
+
+Repeat `--delegate ID` for additional packages. Assignments persist across
+updates, withdrawals and republication. Use `publish --reclaim ID` to move
+a package back. The mirror continues to publish `metadata/extras.json`
+even when empty. This format requires the updated profile client. Older
+clients reject the new snapshot.
+
+By default, the publisher creates a development `extras.pem` alongside
+its metadata keys. Root rotation replaces that local role key too. The
+parent signs a sorted list of exact archive paths and authorizes only the
+extras key to sign their index. Both indexes share a generation. Delegated
+publication always checks the full dependency graph. The client still
+verifies package publisher signatures. System packages and CA bundles
+use their existing independent policies.
+
+Run `make vm-delegations` to install Postcard with delegated Hello over
+HTTPS, test the offline cache, rotate the root, update Hello and roll back.
+
 ### Withdraw an application
 
 Use a new catalog generation to stop offering an application. Preview the
@@ -1034,12 +1063,13 @@ a signed root change and a rollback to a launchable app.
 This is a local development mirror. The native client supports one pinned
 root and one HTTPS origin per source, canonical compact TUF
 1.0.31 metadata, one Ed25519 key per role, and up to 128 current releases in
-a 64 KiB index. It checks expiry and generation rollback using the stored
+indexes of up to 64 KiB each. It checks expiry and generation rollback using the stored
 catalog. HTTPS supports DNS names and IPv4, TLS 1.2 and 1.3, and either
 system trust or an explicit PEM CA file up to 8 KiB. The client saves
 that choice with the catalog and refuses subsequent HTTP downgrades. For older local HTTP fixtures, use
 `repo.py serve` on port 8080 and a separate test profile. The native client
 resolves exact pins and bounded ranges within a limit of 16 downloads and 64 MiB of
-expanded archives. Delegations remain open.
+expanded archives. One terminating `extras` delegation is supported for
+profile packages. Nested delegations and wildcard paths are unsupported.
 The development publisher keeps all roles on one host. Separate key custody,
 trusted time and an operational key recovery procedure are prerequisites for public operation.

@@ -97,6 +97,41 @@ class PublisherTest(unittest.TestCase):
         repo.publish(self.base, [])
         repo.check(self.base)
 
+    def test_delegation_assignments_preserve_release_floors(self):
+        repo.publish(self.base, [self.first])
+        postcard = repo.build_app(self.base, "postcard", 1)
+        before = self.snapshot()
+        for options in (dict(delegate=["unknown"]), dict(reclaim=["example.hello"]),
+                        dict(delegate=["example.hello"], reclaim=["example.hello"])):
+            with self.assertRaisesRegex(ValueError, "delegation"):
+                repo.publish(self.base, [], **options)
+        repo.publish(self.base, [postcard], delegate=["example.postcard"], dry_run=True)
+        self.assertEqual(before, self.snapshot())
+        repo.publish(self.base, [postcard], delegate=["example.postcard"])
+        self.assertEqual((self.state / "extras.pem").stat().st_mode & 0o777, 0o600)
+        repo.publish(self.base, [], withdraw=["example.postcard"])
+        repo.check(self.base)
+        child = self.public / "metadata/extras.json"
+        self.assertFalse(repo.Metadata.from_bytes(child.read_bytes()).signed.targets)
+        with self.assertRaisesRegex(ValueError, "newer release"):
+            repo.publish(self.base, [postcard])
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 2, hello_revision=1)])
+        targets = repo.Metadata.from_bytes(child.read_bytes()).signed.targets
+        self.assertEqual([t.custom["id"] for t in targets.values()], ["example.postcard"])
+        repo.check(self.base)
+
+    def test_delegation_missing_key_and_system_scope(self):
+        repo.publish(self.base, [self.first], delegate=["example.hello"])
+        (self.state / "extras.pem").unlink()
+        before = self.snapshot()
+        with self.assertRaises(FileNotFoundError):
+            repo.publish(self.base, [])
+        self.assertEqual(before, self.snapshot())
+        system = self.base / "system"
+        repo.initialize(system, system=True)
+        with self.assertRaisesRegex(ValueError, "profile mirror"):
+            repo.publish(system, [], delegate=["example.system-hello"])
+
     def test_root_rotation_requires_the_current_signer(self):
         repo.publish(self.base, [self.first])
         (self.state / "root.pem").write_bytes((self.state / "targets.pem").read_bytes())
