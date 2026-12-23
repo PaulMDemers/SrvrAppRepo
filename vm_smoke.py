@@ -338,7 +338,8 @@ def catalog_refresh(base, send, catalog):
     else:
         packages = [repo.hello(base, 2)]
     if catalog in ("dependencies", "missing", "remove", "clean", "coordinated"):
-        packages.append(repo.build_app(base, "postcard", 2, hello_revision=2))
+        packages.append(repo.build_app(base, "postcard", 2, hello_revision=2,
+                                       hello_before=4 if catalog == "dependencies" else None))
     if catalog in DEPENDENCY_RECOVERY:
         packages.append(repo.build_app(base, "postcard", 2, hello_revision=2,
                                        executable=repo.OS / "build/srvrapprepo/crash.elf"))
@@ -400,7 +401,7 @@ def catalog_refresh(base, send, catalog):
     if catalog == "dependencies":
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
              b"example.postcard\t1.0.0-2", b"Postcard from example.hello: Hello from SrvrOS!",
-             b"Checked 2 package(s) and 1 active dependency pin(s)", b"Requires: example.hello 1.0.0-2",
+             b"Checked 2 package(s) and 1 active dependency pin(s)", b"Requires: example.hello >=1.0.0-2 <1.0.0-4",
              b"Rollback example.postcard 1.0.0-1 requires example.hello 1.0.0-1",
              b"example.hello\t1.0.0-1\t1.0.0-2\tCandidate", b"Would upgrade example.hello 1.0.0-2.",
              b"Upgraded example.postcard 1.0.0-2.",

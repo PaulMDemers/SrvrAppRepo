@@ -2092,7 +2092,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(requests, [])
 
     def fixture(self, name, dependencies, revision=1, application=None, version="1.0.0"):
-        """Sign a minimal package with an arbitrary exact dependency list."""
+        """Sign a minimal package with exact dependencies or revision ranges."""
         folder = self.base / f"{name}-{revision}"
         bundle = folder / "payload/apps/Test.app/Contents"
         (bundle / "bin").mkdir(parents=True)
@@ -2105,13 +2105,87 @@ class RepositoryTest(unittest.TestCase):
         recipe = json.loads((repo.HERE / "packages/hello/recipe.json").read_text())
         recipe.update(id="example." + name, revision=revision, version=version,
                       applications=[{"id": app["id"], "path": "apps/Test.app"}],
-                      requires=[{"id": "example." + dep, "version": "1.0.0", "revision": rev}
-                                for dep, rev in dependencies])
+                      requires=[{"id": "example." + dep, "version": "1.0.0", "revision": rev,
+                                 **({"before_version": "1.0.0", "before_revision": end[0]} if end else {})}
+                                for dep, rev, *end in dependencies])
         (folder / "recipe.json").write_text(json.dumps(recipe))
         out = folder / "test.srvpkg"
         repo.package_tool("pack", folder / "recipe.json", folder / "payload", "-o", out,
                           "--sign-key", self.base / "private/publisher.pem")
         return out
+
+    def test_ranges_accept_updates_and_enforce_upper_bound(self):
+        card = repo.build_app(self.base, "postcard", 1, hello_before=3)
+        repo.publish(self.base, [card], strict=True)
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        self.cli("install", "--repo", "example.postcard")
+        self.cli("mark", "manual", "example.hello")
+        self.cli("mark", "auto", "example.hello")
+        requirement = "example.hello >=1.0.0-1 <1.0.0-3"
+        self.assertIn(requirement, self.cli("inspect", card))
+        self.assertIn(requirement, self.cli("show", "example.postcard"))
+        self.assertIn(requirement, self.cli("why", "example.hello"))
+        root = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        for name, version in (("example.hello", 1), ("example.postcard", 2)):
+            app = root / name
+            receipt = app / (app / "active").read_text().splitlines()[0] / ".srvpkg-receipt"
+            self.assertTrue(receipt.read_bytes().startswith(f"SRVPKG-RECEIPT-{version}\n".encode()))
+        repo.publish(self.base, [repo.hello(self.base, 2)], strict=True)
+        self.cli("update")
+        self.cli("upgrade", "example.hello")
+        self.cli("check")
+        third = repo.hello(self.base, 3)
+        with self.assertRaisesRegex(ValueError, "unavailable"):
+            repo.publish(self.base, [third], strict=True)
+        self.cli("install", third, error="dependency")
+        self.cli("rollback", "example.hello")
+        self.cli("check")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.cli("remove", "example.hello", error="dependency")
+
+    def test_ranges_shared_dependency_intersection(self):
+        self.trust()
+        self.cli("install", self.first)
+        left = self.fixture("left", [("hello", 1, 4)])
+        right = self.fixture("right", [("hello", 2)])
+        both = self.fixture("both", [("left", 1), ("right", 1)])
+        repo.publish(self.base, [left, right, both, repo.hello(self.base, 2)], strict=True)
+        self.cli("update", self.origin, self.root)
+        self.assertIn("Keep example.hello 1.0.0-1", self.cli("plan", "example.left"))
+        plan = self.cli("plan", "example.both")
+        self.assertEqual(plan.count("Install example.hello 1.0.0-2"), 1)
+        self.assertLess(plan.index("example.hello"), plan.index("example.left"))
+        self.cli("install", "--repo", "example.both")
+        self.cli("check")
+        self.cli("rollback", "example.hello", error="dependency")
+
+    def test_ranges_conflict_before_activation(self):
+        self.trust()
+        self.cli("install", self.first)
+        repo.publish(self.base, [self.fixture("left", [("hello", 1, 2)]),
+                                 self.fixture("right", [("hello", 2, 4)]),
+                                 self.fixture("both", [("left", 1), ("right", 1)]), repo.hello(self.base, 2)])
+        self.cli("update", self.origin, self.root)
+        self.cli("install", "--repo", "example.both", error="Conflicting")
+        self.assertNotIn("example.left", self.cli("list"))
+        self.assertIn("1.0.0-1", self.cli("list"))
+
+    def test_ranges_automatic_missing_dependency_and_update(self):
+        self.allow_missing()
+        repo.publish(self.base, [self.fixture("hello", [("lib", 1, 4)], revision=2),
+                                 self.fixture("lib", [], revision=2)], strict=True)
+        self.cli("auto-update", "check")
+        self.assertIn("example.lib\t1.0.0-2", self.cli("list"))
+        self.cli("auto-update", "enable", "example.lib")
+        repo.publish(self.base, [self.fixture("lib", [], revision=3)], strict=True)
+        self.cli("auto-update", "check")
+        self.assertIn("example.lib\t1.0.0-3", self.cli("list"))
+        self.cli("check")
+        repo.publish(self.base, [self.fixture("lib", [], revision=4)])
+        self.cli("auto-update", "check", error="dependency")
+        self.assertIn("example.lib\t1.0.0-3", self.cli("list"))
+        self.cli("check")
 
     def install_chain(self):
         repo.publish(self.base, [self.fixture("left", [("hello", 1)]),
