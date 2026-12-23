@@ -166,7 +166,7 @@ srvpkg auto-refresh status
 
 At the next graphical login, SrvrOS checks the mirror once online and
 then every six hours after success. Failures retry after 15 seconds,
-doubling up to one hour. The session worker fetches only signed metadata.
+doubling up to one hour. By default the worker fetches only signed metadata.
 Publishing a new release makes it searchable after the next successful
 check. Users choose when to install or upgrade.
 
@@ -177,6 +177,32 @@ origin, pinned root and CA choice. System trust updates run independently.
 Run `make vm-catalog` to configure a disposable profile, publish a second
 generation and start its desktop. The test exits the session and verifies
 that the new release is searchable and the installed package list is empty.
+
+### Automatic app updates
+
+With the publisher trusted and catalog refresh enabled, install Hello
+and opt in to future releases. Try this before installing Postcard, which
+requires Hello revision 1.
+
+```sh
+srvpkg install --repo example.hello
+srvpkg auto-update enable example.hello
+srvpkg auto-update status example.hello
+```
+
+Publish a higher revision as described under [Publish an upgrade](#publish-an-upgrade).
+Wait for the next desktop refresh or run `srvpkg auto-update check` to
+refresh and update all enrolled apps immediately. Confirm the result with
+`srvpkg list`. Use `srvpkg auto-update disable example.hello` to opt out.
+
+The client requires a newer release, the same application ID and trusted
+publisher key, and satisfied exact dependencies. It leaves new package
+installation and dependency changes to the user. Each release activates
+independently. Rolling back suspends updates for that app until you opt
+in again. A plain `srvpkg auto-refresh check` only refreshes metadata.
+
+Run `make vm-app-updates` for a disposable desktop login that upgrades
+Hello automatically, launches it, rolls back and checks the opt-in state.
 
 ### Install Postcard with its exact dependency
 

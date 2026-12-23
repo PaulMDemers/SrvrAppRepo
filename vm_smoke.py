@@ -119,15 +119,25 @@ cp /fat/repo/profile.id $HOME/profile.id || exit 1
 cp /fat/repo/portable.json $XDG_CONFIG_HOME/srvros/portable.json || exit 1
 srvpkg update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1
 srvpkg auto-refresh enable || exit 1
-echo catalog-ready
 """
+        if catalog == "updates":
+            setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
+srvpkg install --repo example.hello || exit 1
+srvpkg auto-update enable example.hello || exit 1
+"""
+        setup += "echo catalog-ready\n"
         verify = PROFILE + """srvpkg source || exit 1
 srvpkg search hello || exit 1
 srvpkg list || exit 1
-srvpkg auto-refresh disable || exit 1
-echo catalog-ok
 """
+        if catalog == "updates":
+            verify += """srvapp run example.hello -- --check || exit 1
+srvpkg rollback example.hello || exit 1
+srvpkg auto-update status example.hello || exit 1
+"""
+        verify += "srvpkg auto-refresh disable || exit 1\necho catalog-ok\n"
         image.add_directory_files("repo", {
+            "publisher.hex": (base / "private/publisher.hex").read_bytes(),
             "profile.id": b"srvros-profile-v1\n12345678-1234-4234-8234-123456789abc\n",
             "portable.json": b'{"text_size":16,"clock_flags":3,"wallpaper":0,"theme_accent":0,"glass_level":1,"theme_style":0}',
             "ca.pem": (base / "private/tls/ca.pem").read_bytes(),
@@ -171,7 +181,7 @@ def scheduled_refresh(timestamp, original, send):
     print("PASS: supervised CA retry, activation, six-hour schedule and disable without a profile")
 
 
-def catalog_refresh(base, send):
+def catalog_refresh(base, send, catalog):
     from desktop_foundation_smoke import QMP
 
     send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"Automatic catalog refresh enabled.")
@@ -184,6 +194,12 @@ def catalog_refresh(base, send):
     finally:
         qmp.stream.close()
         qmp.sock.close()
+    if catalog == "updates":
+        send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
+             b"Bundle resource: Hello from SrvrOS!", b"Activated example.hello 1.0.0-1",
+             b"Automatic updates for example.hello disabled.", b"catalog-ok")
+        print("PASS: desktop automatically upgraded Hello and rollback suspended updates")
+        return
     send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"1.0.0-2",
          b"No installed profile packages.", b"catalog-ok")
     print("PASS: profile login refreshed only the catalog and logout retired the worker")
@@ -244,7 +260,7 @@ def exercise(base, origin, system, automatic, background, catalog):
             send("")
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
             if catalog:
-                return catalog_refresh(base, send)
+                return catalog_refresh(base, send, catalog)
             if background:
                 return scheduled_refresh(timestamp, original, send)
             send("run /fat/bin/sh /fat/repo/first.sh", b"repository-install-ok", b"example.hello\t1.0.0-1",
@@ -276,10 +292,13 @@ if __name__ == "__main__":
     parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
     parser.add_argument("--auto-ca", action="store_true", help="activate two signed CA generations")
     parser.add_argument("--background-ca", action="store_true", help="check supervised refresh without a profile")
-    parser.add_argument("--catalog", action="store_true", help="check automatic desktop catalog refresh")
+    desktop = parser.add_mutually_exclusive_group()
+    desktop.add_argument("--catalog", action="store_const", const="refresh", help="check desktop catalog refresh")
+    desktop.add_argument("--app-updates", dest="catalog", action="store_const", const="updates",
+                         help="check automatic app upgrades at desktop login")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
-        parser.error("--catalog uses a private CA and cannot be combined with system CA tests")
+        parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
         repo.initialize(base)

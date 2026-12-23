@@ -82,6 +82,153 @@ class RepositoryTest(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"https://127.0.0.1:{server.server_port}", requests
 
+    def installed_mirror(self, before_get=None):
+        tls = self.base / "private/tls"
+        mirror_tls.initialize(tls)
+        url, requests = self.tls_mirror(tls, before_get=before_get)
+        self.cli("update", url, self.root, tls / "ca.pem")
+        self.trust()
+        self.cli("install", "--repo", "example.hello")
+        return url, requests
+
+    def test_automatic_updates_require_consent_and_respect_rollback(self):
+        url, requests = self.installed_mirror()
+        app = "example.hello"
+        self.cli("auto-update", "enable", app, error="catalog refresh")
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.missing", error="not active")
+        self.cli("auto-update", "disable", "../active", error="Invalid package ID")
+        repo.publish(self.base, [repo.hello(self.base, 2), repo.build_app(self.base, "postcard", 1)])
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.cli("auto-update", "enable", app)
+        self.cli("auto-refresh", "check")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.assertIn("Updated example.hello 1.0.0-2", self.cli("auto-update", "check"))
+        self.assertEqual(sum(path.startswith("/pool/") for path in requests), 1)
+        self.assertNotIn("postcard", self.cli("list"))
+        self.assertIn("enabled", self.cli("auto-update", "status", app))
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-3", self.cli("list"))
+        self.cli("rollback", app)
+        self.assertIn("disabled", self.cli("auto-update", "status", app))
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-2", self.cli("list"))
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+        self.cli("auto-update", "enable", app)
+        self.cli("auto-refresh", "disable")
+        self.cli("auto-update", "check", error="disabled")
+        self.cli("update", url.replace("127.0.0.1", "localhost"), self.root, self.base / "private/tls/ca.pem")
+        self.cli("auto-refresh", "enable")
+        self.assertIn("disabled", self.cli("auto-update", "status", app))
+
+    def test_automatic_updates_preserve_active_on_failures(self):
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
+        self.installed_mirror()
+        self.cli("install", "--repo", "example.postcard")
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello")
+        archive = repo.hello(self.base, 2)
+        repo.publish(self.base, [archive])
+        pool = self.public / "pool" / (hashlib.sha256(archive.read_bytes()).hexdigest() + ".srvpkg")
+        pool.write_bytes(b"x" * archive.stat().st_size)
+        self.cli("auto-update", "check", error="hash mismatch")
+        shutil.copyfile(archive, pool)
+        self.cli("auto-update", "check", error="exact package dependency")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.cli("remove", "example.postcard")
+        (self.metadata / "targets.json").write_bytes(b"{}")
+        self.cli("auto-update", "check", error="mismatch")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        repo.publish(self.base, [])
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-2", self.cli("list"))
+
+    def test_automatic_updates_reject_another_trusted_publisher(self):
+        self.installed_mirror()
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello")
+        other = self.base / "other"
+        repo.initialize(other)
+        self.cli("trust", other / "private/publisher.hex", "Second publisher")
+        shutil.copyfile(other / "private/publisher.pub", self.base / "private/publisher.pub")
+        repo.publish(self.base, [repo.hello(other, 2)])
+        self.cli("auto-update", "check", error="publisher changed")
+        self.assertIn("1.0.0-1", self.cli("list"))
+
+    def test_automatic_updates_keep_independent_apps_separate(self):
+        url, requests = self.ca_channel()
+        repo.publish(self.base, [self.fixture("reader", [])])
+        self.cli("update", url, self.root)
+        self.trust()
+        self.cli("auto-refresh", "enable")
+        for app in ("example.hello", "example.reader"):
+            self.cli("install", "--repo", app)
+            self.cli("auto-update", "enable", app)
+        # Hello now needs a new package. Reader can still upgrade on its own.
+        missing = self.fixture("missing", [])
+        repo.publish(self.base, [missing, self.fixture("hello", [("missing", 1)], revision=2),
+                                 self.fixture("reader", [], revision=2)])
+        requests.clear()
+        self.cli("auto-update", "check", error="exact package dependency")
+        installed = self.cli("list")
+        self.assertIn("example.hello\t1.0.0-1", installed)
+        self.assertIn("example.reader\t1.0.0-2", installed)
+        self.assertNotIn("example.missing", installed)
+        self.assertEqual(sum(path.startswith("/pool/") for path in requests), 2)
+        self.assertFalse(any(path.startswith("/trust/") for path in requests))
+
+    def test_automatic_updates_reject_changed_application(self):
+        self.installed_mirror()
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello")
+        repo.publish(self.base, [self.fixture("hello", [], revision=2, application="example.other")])
+        self.cli("auto-update", "check", error="Application ID changed")
+        self.assertIn("example.hello\t1.0.0-1", self.cli("list"))
+
+    def test_automatic_updates_yield_to_manual_changes(self):
+        waiting = threading.Event()
+        release = threading.Event()
+
+        def pause(path):
+            if path.startswith("/pool/") and not waiting.is_set():
+                waiting.set()
+                release.wait(timeout=12)
+
+        waiting.set()
+        self.installed_mirror(before_get=pause)
+        self.cli("auto-refresh", "enable")
+        app = "example.hello"
+        self.cli("install", repo.hello(self.base, 2))
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        for action in ("disable", "rollback", "replace", "remove"):
+            self.cli("auto-update", "enable", app)
+            waiting.clear()
+            release.clear()
+            with subprocess.Popen([repo.OS / "build/tools/srvpkg-host", "auto-update", "check"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    self.assertTrue(waiting.wait(timeout=5))
+                    self.assertIn("1.0.0-3", self.cli("search", "hello"))
+                    if action == "disable":
+                        self.cli("auto-update", "disable", app)
+                    elif action == "replace":
+                        self.cli("install", self.base / "hello-1.0.0-2.srvpkg")
+                    else:
+                        self.cli(action, app)
+                finally:
+                    release.set()
+                _, stderr = proc.communicate(timeout=5)
+                self.assertNotEqual(proc.returncode, 0, stderr)
+                self.assertIn("disabled during download" if action == "disable" else "conflicts", stderr)
+            self.assertIn("disabled", self.cli("auto-update", "status", app))
+            self.assertNotIn("1.0.0-3", self.cli("list"))
+        self.assertIn("No installed", self.cli("list"))
+
     def test_automatic_catalog_refresh_is_metadata_only(self):
         tls = self.base / "private/tls"
         mirror_tls.initialize(tls)
@@ -390,18 +537,19 @@ class RepositoryTest(unittest.TestCase):
             self.cli("update", bad, self.root, tls / "ca.pem", error="without a path")
         self.assertEqual(requests, [])
 
-    def fixture(self, name, dependencies):
+    def fixture(self, name, dependencies, revision=1, application=None):
         """Sign a minimal package with an arbitrary exact dependency list."""
-        folder = self.base / name
+        folder = self.base / f"{name}-{revision}"
         bundle = folder / "payload/apps/Test.app/Contents"
         (bundle / "bin").mkdir(parents=True)
         shutil.copyfile(repo.OS / "build/examples/hello-bundle/hello.elf", bundle / "bin/hello")
         (bundle / "bin/hello").chmod(0o755)
         app = json.loads((repo.OS / "examples/hello-bundle/manifest.json").read_text())
-        app["id"] = "example." + name
+        app["id"] = application or "example." + name
         (bundle / "manifest.json").write_text(json.dumps(app))
         recipe = json.loads((repo.HERE / "packages/hello/recipe.json").read_text())
-        recipe.update(id=app["id"], applications=[{"id": app["id"], "path": "apps/Test.app"}],
+        recipe.update(id="example." + name, revision=revision,
+                      applications=[{"id": app["id"], "path": "apps/Test.app"}],
                       requires=[{"id": "example." + dep, "version": "1.0.0", "revision": rev}
                                 for dep, rev in dependencies])
         (folder / "recipe.json").write_text(json.dumps(recipe))
