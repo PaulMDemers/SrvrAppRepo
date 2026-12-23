@@ -220,8 +220,8 @@ srvpkg auto-rollback status
 
 The policy starts disabled. It covers independent automatic upgrades when
 launching by application ID. A failed bundle validation or a loader rejection
-can trigger recovery. Coordinated dependency upgrades require group
-rollback. A recovered launch reports failure so you can
+can trigger recovery. Coordinated dependency upgrades require the
+`--coordinated` option. A recovered launch reports failure so you can
 decide when to retry. Check `srvpkg list` and `srvpkg auto-update status
 example.hello` before re-enrolling Hello once a fixed version is available.
 Use `srvpkg auto-rollback disable` to opt out.
@@ -246,6 +246,28 @@ Run `make vm-crash-rollback` to publish a test-only Hello update in a
 disposable mirror. The guest checks that a normal exit of 134 keeps the
 upgrade, then that SIGABRT restores the original Hello. It launches the
 restored release and cleans up the failed generation.
+
+### Recover a coordinated dependency update
+
+Run `make vm-coordinated-rollback` to have the desktop update Hello and
+Postcard together. Postcard revision 2 requires Hello revision 2. When
+Hello aborts, the test checks that both return to revision 1, Postcard
+can read Hello's greeting and cleanup removes both failed releases.
+
+To include coordinated updates in launch failure recovery, use
+`srvpkg auto-rollback enable --coordinated`. To cover crashes too, run
+
+```sh
+srvpkg auto-rollback enable --coordinated --on-crash
+srvpkg auto-rollback status
+```
+
+Each enable command replaces the previous settings. Recovery applies
+only to packages upgraded together with a previous release for every
+member. A newly installed dependency, a changed member or an incompatible
+pin from another app prevents automatic group rollback. A successful
+restore suspends automatic updates for the whole set. Check `srvpkg list`
+and re-enroll each package when fixed versions are available.
 
 ### Install Postcard with its exact dependency
 
