@@ -21,7 +21,7 @@ import mirror_tls
 sys.path.insert(0, str(repo.OS / "tools"))
 from exfat_test_image import ExfatFixture
 
-DEPENDENCY_RECOVERY = ("new-dependency", "rollback-remove")
+DEPENDENCY_RECOVERY = ("new-dependency", "rollback-remove", "rollback-clean")
 STANDALONE_UPDATES = ("missing", "remove", "clean", *DEPENDENCY_RECOVERY)
 
 PROFILE = """export PATH=/fat/bin:/bin
@@ -146,10 +146,10 @@ srvpkg list || exit 1
 srvpkg auto-update enable example.postcard --install-missing || exit 1
 """
         if catalog in DEPENDENCY_RECOVERY:
-            setup += """srvpkg auto-rollback enable --coordinated --on-crash || exit 1
-srvpkg auto-clean enable || exit 1
-"""
-        if catalog in ("remove", "clean", "rollback-remove"):
+            setup += "srvpkg auto-rollback enable --coordinated --on-crash || exit 1\n"
+            if catalog != "rollback-remove":
+                setup += "srvpkg auto-clean enable || exit 1\n"
+        if catalog in ("remove", "clean", "rollback-remove", "rollback-clean"):
             setup += "srvpkg auto-remove enable || exit 1\n"
         if catalog == "clean":
             # Simulate a stage abandoned before its active marker was published.
@@ -178,7 +178,7 @@ if srvapp run example.hello -- --check; then exit 1; fi
             verify += """srvpkg list || exit 1
 srvpkg auto-update status example.hello || exit 1
 srvapp run example.hello -- --check || exit 1
-srvpkg auto-clean check || exit 1
+srvpkg auto-clean plan || exit 1
 """
         if catalog == "updates":
             verify += """srvapp run example.hello -- --check || exit 1
@@ -191,21 +191,20 @@ srvpkg list || exit 1
 srvpkg auto-update status example.hello || exit 1
 srvpkg auto-update status example.postcard || exit 1
 srvapp run example.postcard -- --check || exit 1
-srvpkg auto-clean check || exit 1
+srvpkg auto-clean plan || exit 1
 """
         if catalog in DEPENDENCY_RECOVERY:
             verify += """if srvapp run example.postcard; then exit 1; fi
 echo after-recovery
+srvpkg auto-clean plan || exit 1
 srvpkg list || exit 1
 srvpkg auto-update status example.postcard || exit 1
 """
-            if catalog == "rollback-remove":
+            if catalog != "new-dependency":
                 verify += "srvpkg auto-remove plan || exit 1\n"
             else:
                 verify += "srvpkg auto-remove enable || exit 1\nsrvpkg auto-remove check || exit 1\n"
-            verify += """srvapp run example.postcard -- --check || exit 1
-srvpkg auto-clean check || exit 1
-"""
+            verify += "srvapp run example.postcard -- --check || exit 1\n"
         if catalog == "dependencies":
             verify += """srvapp run example.postcard -- --check || exit 1
 if srvpkg rollback example.hello; then exit 1; fi
@@ -324,23 +323,24 @@ def catalog_refresh(base, send, catalog):
         print("PASS: desktop installed missing Hello with Postcard and rollback restored standalone mode")
         return
     if catalog in DEPENDENCY_RECOVERY:
-        automatic = catalog == "rollback-remove"
+        automatic = catalog != "new-dependency"
+        cleanup = b"Would remove 2 generation(s)" if catalog == "rollback-remove" else b"Would remove 0 generation(s)"
         outcome = b"No unused dependencies." if automatic else b"Removed unused dependency example.hello."
         output = send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2", b"example.postcard\t1.0.0-2",
                       b"Test release started", b"restored previous release of example.postcard after crash",
                       b"after-recovery", b"example.postcard\t1.0.0-1", b"Automatic updates for example.postcard disabled.",
-                      outcome, b"Postcard from bundle: Greetings from Postcard!", b"Removed 2 generation(s)", b"catalog-ok")
+                      outcome, b"Postcard from bundle: Greetings from Postcard!", cleanup, b"catalog-ok")
         remaining = output.split(b"after-recovery", 1)[1]
         if (b"example.hello\t" in remaining) == automatic:
             raise RuntimeError("unexpected Hello activation after rollback")
-        print("PASS: Postcard crash restored standalone mode and removal followed profile consent")
+        print("PASS: Postcard recovered and removal and cleanup followed their separate settings")
         return
     if catalog == "coordinated":
         send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2", b"example.postcard\t1.0.0-2",
              b"Test release started", b"restored previous release of example.hello after crash",
              b"example.hello\t1.0.0-1", b"example.postcard\t1.0.0-1",
              b"Automatic updates for example.hello disabled.", b"Automatic updates for example.postcard disabled.",
-             b"Postcard from example.hello: Hello from SrvrOS!", b"Removed 2 generation(s)", b"catalog-ok")
+             b"Postcard from example.hello: Hello from SrvrOS!", b"Would remove 0 generation(s)", b"catalog-ok")
         print("PASS: Hello crash restored both pinned packages and retired both failed generations")
         return
     if catalog == "dependencies":
@@ -356,14 +356,14 @@ def catalog_refresh(base, send, catalog):
              b"Test release returning 134", b"Automatic updates for example.hello enabled.",
              b"Test release started", b"restored previous release of example.hello after crash",
              b"example.hello\t1.0.0-1", b"Automatic updates for example.hello disabled.",
-             b"Bundle resource: Hello from SrvrOS!", b"Removed 1 generation(s)", b"catalog-ok")
+             b"Bundle resource: Hello from SrvrOS!", b"Would remove 0 generation(s)", b"catalog-ok")
         print("PASS: ordinary exit retained the upgrade, SIGABRT restored Hello and suspended updates")
         return
     if catalog == "rollback":
         send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
              b"restored previous release of example.hello", b"example.hello\t1.0.0-1",
              b"Automatic updates for example.hello disabled.", b"Bundle resource: Hello from SrvrOS!",
-             b"Removed 1 generation(s)", b"catalog-ok")
+             b"Would remove 0 generation(s)", b"catalog-ok")
         print("PASS: failed launch restored Hello, suspended updates and allowed cleanup")
         return
     if catalog == "updates":
@@ -486,6 +486,8 @@ if __name__ == "__main__":
                          help="restore an app that installed a new dependency before crashing")
     desktop.add_argument("--rollback-auto-remove", dest="catalog", action="store_const", const="rollback-remove",
                          help="remove newly unused Hello automatically when Postcard rolls back")
+    desktop.add_argument("--rollback-auto-clean", dest="catalog", action="store_const", const="rollback-clean",
+                         help="reclaim failed Postcard and unused Hello immediately after crash recovery")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
