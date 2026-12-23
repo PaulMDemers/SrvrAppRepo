@@ -1153,6 +1153,36 @@ root changes with `srvpkg system rotate-root VERSION`. Run
 `make vm-live-repository` for a complete test with a throwaway TLS CA,
 a signed root change and a rollback to a launchable app.
 
+### Scheduled system upgrades
+
+After a successful `srvpkg system update`, an administrator can opt in.
+The service is disabled in new images. Choose the desired scope and
+review the plan against the verified catalog before starting it.
+
+```sh
+srvpkg system auto-update refresh-only
+srvpkg system auto-update check
+srvpkg system auto-update enable
+srvpkg system auto-update plan
+service enable system-update
+```
+
+Stop after the first two commands and enable the service to refresh
+only the catalog. Plain `enable` upgrades installed packages. Use
+`enable --with-dependencies` only to also authorize new dependencies.
+A successful service check schedules the next check in six hours.
+Inspect `srvpkg system auto-update status` and
+`/fat/var/log/system-update.log`. A live rollback or root change
+requires fresh enrollment. To revoke consent and stop the service, run
+
+```sh
+srvpkg system auto-update disable
+service disable system-update
+```
+
+Run `make vm-automatic-system` to exercise enrollment, a supervised
+upgrade and rollback on a disposable guest disk.
+
 ## Scope
 
 This is a local development mirror. The native client supports one pinned

@@ -330,23 +330,24 @@ echo browser-launch-ok
     return disk
 
 
-def scheduled_refresh(timestamp, original, send):
-    def wait_for_log(path, marker):
-        until = time.monotonic() + 90
-        while time.monotonic() < until:
-            output = send("run /fat/bin/cat /fat/var/log/" + path)
-            if marker in output:
-                return output
-            time.sleep(2)
-        raise RuntimeError(f"missing service log {marker!r}")
+def wait_for_log(send, path, marker):
+    until = time.monotonic() + 90
+    while time.monotonic() < until:
+        output = send("run /fat/bin/cat /fat/var/log/" + path)
+        if marker in output:
+            return output
+        time.sleep(2)
+    raise RuntimeError(f"missing service log {marker!r}")
 
-    wait_for_log("ca-refresh.log", b"Retrying in 15 seconds.")
+
+def scheduled_refresh(timestamp, original, send):
+    wait_for_log(send, "ca-refresh.log", b"Retrying in 15 seconds.")
     repo.replace(timestamp, original)
-    log = wait_for_log("ca-refresh.log", b"Next check in 21600 seconds.")
+    log = wait_for_log(send, "ca-refresh.log", b"Next check in 21600 seconds.")
     if log.count(b"Activated system CA generation 1.") != 1:
         raise RuntimeError("expected exactly one scheduled activation")
     send("run /fat/bin/sh /fat/repo/disable.sh", b"ca-refresh config ok", b"ca-refresh disabled")
-    wait_for_log("svscan.log", b"ca-refresh disabled stop")
+    wait_for_log(send, "svscan.log", b"ca-refresh disabled stop")
     print("PASS: supervised CA retry, activation, six-hour schedule and disable without a profile")
 
 
@@ -645,11 +646,21 @@ def live_system(base, power=False):
     print("PASS: live system installation, upgrade, reboot, rollback, launch and removal")
 
 
-def live_repository(base, origin):
+def live_repository(base, origin, automatic=False):
     repo.publish(base, [repo.hello(base, 1)])
     source = repo.system_config(base, origin)
     iso = system_iso(base, None, live=True, source=source)
     disk = base / "remote.exfat"
+    if automatic:
+        image = ExfatFixture((repo.OS / "build/srvros.exfat").read_bytes())
+        image.add_directory_files("repo", {
+            "enable.sh": b"service system-update check-config && service enable system-update\n",
+            "disable.sh": b"service disable system-update\n",
+        })
+        disk.write_bytes(image.data)
+        boot(base, disk, iso, live="automatic")
+        print("PASS: supervised system upgrade, opt-in, refresh only, preview, rollback and disable")
+        return
     shutil.copyfile(repo.OS / "build/srvros.exfat", disk)
     boot(base, disk, iso, live="remote")
     print("PASS: live HTTPS system catalog, plan, install, signing root rotation, upgrade and rollback")
@@ -682,12 +693,33 @@ def live_commands(base, send, phase, startup):
                 send(tool + "rollback", b"generation 3.", ok)
                 return
         send(f"run /cut {phase[4:]} system install /fat/repo/second.srvpkg", cut=True)
-    elif phase == "remote":
+    elif phase in ("remote", "automatic"):
         send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
         send(tool + "update", b"System repository generation 1, root 1", ok)
         send(tool + "search Hello", b"example.system-hello\t1.0.0-1", ok)
         send(tool + "plan --repo example.system-hello", b"Install example.system-hello", ok)
         send(tool + "install --repo example.system-hello", b"generation 1.", ok)
+        if phase == "automatic":
+            auto = tool + "auto-update "
+            send(auto + "status", b"Automatic system updates: disabled.", ok)
+            send(auto + "check", b"Automatic system updates are disabled.", b"exited status=1")
+            send(auto + "refresh-only", b"Automatic system updates: refresh only.", ok)
+            repo.publish(base, [repo.hello(base, 2)])
+            send(auto + "check", b"System repository generation 2", ok)
+            send(tool + "check", b"Checked example.system-hello 1.0.0-1", ok)
+            send(auto + "enable", b"Automatic system updates: installed packages.", ok)
+            send(auto + "plan", b"Replace example.system-hello 1.0.0-2", ok)
+            send("run /fat/bin/sh /fat/repo/enable.sh", b"system-update enabled", ok)
+            log = wait_for_log(send, "system-update.log", b"Next check in 21600 seconds.")
+            if log.count(b"Activated live system generation 2.") != 1:
+                raise RuntimeError("expected one supervised system upgrade")
+            send(tool + "check", b"Checked example.system-hello 1.0.0-2", ok)
+            send(tool + "rollback", b"generation 3.", ok)
+            send(auto + "status", b"Automatic system updates: disabled.", ok)
+            send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 1", ok)
+            send("run /fat/bin/sh /fat/repo/disable.sh", b"system-update disabled", ok)
+            wait_for_log(send, "svscan.log", b"system-update disabled stop")
+            return
         repo.publish(base, [], rotate=True)
         repo.publish(base, [repo.hello(base, 2)])
         send(tool + "rotate-root 2", b"System repository generation 3, root 2", ok)
@@ -835,6 +867,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     system_tests = parser.add_mutually_exclusive_group()
     system_tests.add_argument("--delegations", action="store_true", help="resolve a delegated profile dependency")
+    system_tests.add_argument("--automatic-system", action="store_true", help="supervise opt-in system upgrades")
     system_tests.add_argument("--live-repository", action="store_true", help="install live system packages over HTTPS")
     system_tests.add_argument("--power-recovery", action="store_true", help="kill QEMU across live catalog publication")
     system_tests.add_argument("--live-system", action="store_true", help="install system packages on a running guest")
@@ -871,7 +904,7 @@ if __name__ == "__main__":
     desktop.add_argument("--auto-resume", dest="catalog", action="store_const", const="resume",
                          help="skip a rejected release after cleanup and resume at a newer revision")
     args = parser.parse_args()
-    addons = args.system_packages or args.live_system or args.live_repository or args.power_recovery
+    addons = args.system_packages or args.live_system or args.live_repository or args.automatic_system or args.power_recovery
     if (addons or args.delegations) and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
         parser.error("system package and delegation tests require separate images")
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
@@ -881,9 +914,9 @@ if __name__ == "__main__":
         repo.initialize(base, system=addons)
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
-        if args.live_repository:
+        if args.live_repository or args.automatic_system:
             with mirror(base) as origin:
-                live_repository(base, origin)
+                live_repository(base, origin, args.automatic_system)
             sys.exit(0)
         if args.live_system or args.power_recovery:
             live_system(base, args.power_recovery)
