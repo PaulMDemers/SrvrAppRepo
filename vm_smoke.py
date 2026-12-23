@@ -206,7 +206,10 @@ srvpkg auto-update status example.postcard || exit 1
                 verify += "srvpkg auto-remove enable || exit 1\nsrvpkg auto-remove check || exit 1\n"
             verify += "srvapp run example.postcard -- --check || exit 1\n"
         if catalog == "dependencies":
-            verify += """srvapp run example.postcard -- --check || exit 1
+            verify += """srvpkg check || exit 1
+srvpkg show example.postcard || exit 1
+srvpkg why example.hello || exit 1
+srvapp run example.postcard -- --check || exit 1
 if srvpkg rollback example.hello; then exit 1; fi
 srvpkg rollback --group example.hello example.postcard || exit 1
 srvpkg auto-update status example.hello || exit 1
@@ -234,7 +237,10 @@ srvpkg list || exit 1
             verify += """srvpkg auto-update check || exit 1
 srvpkg auto-update status example.hello || exit 1
 """
-            extra["resume.sh"] = (PROFILE + """srvpkg auto-update check || exit 1
+            extra["resume.sh"] = (PROFILE + """srvpkg auto-update plan example.hello || exit 1
+srvpkg auto-refresh check || exit 1
+srvpkg auto-update plan || exit 1
+srvpkg auto-update check || exit 1
 srvpkg list || exit 1
 srvpkg auto-update status example.hello || exit 1
 srvapp run example.hello -- --check || exit 1
@@ -363,6 +369,8 @@ def catalog_refresh(base, send, catalog):
     if catalog == "dependencies":
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
              b"example.postcard\t1.0.0-2", b"Postcard from example.hello: Hello from SrvrOS!",
+             b"Checked 2 package(s) and 1 active dependency pin(s)", b"Requires: example.hello 1.0.0-2",
+             b"Rollback example.postcard 1.0.0-1 requires example.hello 1.0.0-1",
              b"exact package dependency", b"example.hello\t1.0.0-1", b"example.postcard\t1.0.0-1",
              b"Automatic updates for example.hello disabled.",
              b"Automatic updates for example.postcard disabled.", b"catalog-ok")
@@ -378,7 +386,8 @@ def catalog_refresh(base, send, catalog):
             if output.count(suspended_hello) != 2:
                 raise RuntimeError("the rejected release did not stay suspended")
             repo.publish(base, [repo.hello(base, 3)])
-            send("run /fat/bin/sh /fat/repo/resume.sh", b"Updated example.hello 1.0.0-3.",
+            send("run /fat/bin/sh /fat/repo/resume.sh", b"Suspended until newer than 1.0.0-2",
+                 b"example.hello\t1.0.0-1\t1.0.0-3\tno\tResume", b"Updated example.hello 1.0.0-3.",
                  b"example.hello\t1.0.0-3", b"Automatic updates for example.hello enabled.",
                  b"Bundle resource: Hello from SrvrOS!", b"failed\tlaunch\texample.hello\t1.0.0-2",
                  b"ok\tauto-rollback\texample.hello\t1.0.0-1", b"ok\tsuspend\texample.hello\t1.0.0-2",

@@ -205,6 +205,23 @@ refreshes metadata.
 Run `make vm-app-updates` for a disposable desktop login that upgrades
 Hello automatically, launches it, rolls back and checks the opt-in state.
 
+### Preview automatic updates
+
+After publishing a release, refresh the catalog and inspect the candidates.
+
+```sh
+srvpkg auto-refresh check
+srvpkg auto-update plan
+srvpkg auto-update plan example.hello
+```
+
+The preview uses the cached catalog and makes no network requests. It
+explains skipped packages, including releases suspended after rollback.
+`make vm-auto-resume` checks that Hello stays suspended at revision 2
+and appears as `Resume` when the catalog offers revision 3. The online
+`srvpkg auto-update check` still verifies each archive and its dependencies
+before making changes.
+
 ### Restore an update that fails to launch
 
 Run `make vm-auto-rollback` for a disposable desktop test. The worker updates
@@ -325,6 +342,20 @@ desktop use `srvapp open example.postcard`. The preview downloads and
 verifies the required packages without activating them. Installation repeats
 verification and activates dependencies first. Each activation commits
 separately. A storage failure may leave completed dependencies installed.
+
+### Inspect installed dependencies
+
+```sh
+srvpkg show example.postcard
+srvpkg why example.hello
+srvpkg check
+```
+
+After installing Postcard, `why` shows its exact requirement on Hello.
+After a coordinated upgrade it also shows the older requirement from
+the rollback release. `check` verifies that active pins match the installed
+versions. All three commands work offline. Run `make vm-dependency-updates`
+to check these results in the guest.
 
 ### Publish matching dependency upgrades
 
