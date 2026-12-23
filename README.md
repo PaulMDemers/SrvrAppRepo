@@ -959,8 +959,10 @@ of the boot image and leaves the regular guest image unchanged.
 
 Run `make vm-power-recovery` to kill QEMU immediately before and after
 publication of the active catalog. The test boots the same disposable
-disk three times, checks the recovered revision, launches the app and
-verifies downgrade protection and rollback. Only the private test ISO has
+disk without the publisher key to check that startup services stay
+stopped. Trusted boots must recover before service startup. The test
+checks each recovered revision, launches the app and verifies downgrade
+protection and rollback. Only the private test ISO has
 the installer with stop points. The guest never handles a shutdown request.
 These tests cover completed filesystem operations. They cannot simulate a
 torn sector or a controller that ignores flushes.
@@ -984,7 +986,9 @@ srvpkg system rollback
 
 Local installs authenticate the publisher directly. Pass all dependencies
 as additional archives. Stop app launches while applying changes. If
-interrupted, run `srvpkg system recover` before resuming use. See the
+interrupted, run `srvpkg system recover` and `srvpkg system check` before
+resuming use. On reboot, normal system init handles a pending journal
+before starting services. See the
 [SrvrOS live installation guide](https://github.com/PaulMDemers/SrvrOS/blob/main/docs/software-packages.md#live-system-installation)
 for ownership, storage limits and recovery.
 

@@ -48,7 +48,7 @@ def mirror(base):
             server.shutdown()
 
 
-def system_iso(base, policy, live=False, source=None, power=False):
+def system_iso(base, policy, live=False, source=None, power=False, omit_key=False):
     """Append a throwaway root only to a private copy of the boot archive."""
     build = repo.OS / "build"
     archive = base / "initramfs.tar"
@@ -69,7 +69,7 @@ def system_iso(base, policy, live=False, source=None, power=False):
             dst.addfile(member, data)
         if power:
             dst.add(build / "srvrapprepo/cut.elf", arcname="./cut")
-        if live:
+        if live and not omit_key:
             key = base / "private/publisher.hex"
             key.chmod(0o644)
             dst.add(key, arcname="./etc/srvpkg-system.pub")
@@ -629,8 +629,13 @@ def live_system(base, power=False):
     disk.write_bytes(image.data)
     iso = system_iso(base, None, live=True, power=power)
     if power:
-        for phase in ("cut-before", "cut-after", "confirm"):
-            boot(base, disk, iso, live=phase)
+        iso = iso.rename(base / "pinned.iso")
+        boot(base, disk, iso, live="cut-before")
+        # A failed recovery must leave the journal for the next trusted boot.
+        unpinned = system_iso(base, None, live=True, omit_key=True)
+        boot(base, disk, unpinned, live="blocked")
+        boot(base, disk, iso, live="cut-after")
+        boot(base, disk, iso, live="confirm")
         print("PASS: forced QEMU power cuts before and after live catalog commit")
         return
     for phase in ("install", "restore"):
@@ -648,16 +653,23 @@ def live_repository(base, origin):
     print("PASS: live HTTPS system catalog, plan, install, signing root rotation, upgrade and rollback")
 
 
-def live_commands(base, send, phase):
+def live_commands(base, send, phase, startup):
     tool = "run /usr/bin/srvpkg system "
     ok = b"exited status=0"
+    if phase == "blocked":
+        if b"init: services stopped" not in startup or b"init: startup complete" in startup:
+            raise RuntimeError("untrusted boot did not hold startup services")
+        send(tool + "recover", b"no valid system publisher key", b"exited status=1")
+        return
     if phase in ("cut-before", "cut-after", "confirm"):
         if phase == "cut-before":
             send(tool + "install /fat/repo/first.srvpkg", b"generation 1.", ok)
         else:
-            send(tool + "check", b"srvpkg system recover", b"exited status=1")
+            recovered = startup.find(b"init: system package recovery complete")
+            if recovered < 0 or startup.find(b"init: startup complete") < recovered or b"init: readiness=ready" not in startup:
+                raise RuntimeError("package recovery did not precede service startup")
             committed = phase == "confirm"
-            send(tool + "recover", b"Verified committed" if committed else b"selection restored", ok)
+            send(tool + "recover", b"No pending system change.", ok)
             send(tool + "check", b"Checked example.system-hello 1.0.0-2" if committed
                  else b"Checked example.system-hello 1.0.0-1", ok)
             send("run /usr/bin/cat /usr/share/system-hello/version",
@@ -755,9 +767,9 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
             return output
 
         try:
-            send("")
+            startup = send("")
             if live:
-                return live_commands(base, send, live)
+                return live_commands(base, send, live, startup)
             if addons:
                 send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 1", b"exited status=0")
                 send("run /usr/bin/srvapp run example.system-hello -- --check",
