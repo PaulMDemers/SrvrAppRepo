@@ -92,6 +92,147 @@ class RepositoryTest(unittest.TestCase):
         self.cli("install", "--repo", "example.hello")
         return url, requests
 
+    def allow_missing(self, before_get=None):
+        _, requests = self.installed_mirror(before_get)
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello", "--install-missing")
+        requests.clear()
+        return requests
+
+    def test_new_dependencies_need_separate_consent_and_share_one_download(self):
+        _, requests = self.installed_mirror()
+        app = "example.hello"
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", app)
+        repo.publish(self.base, [self.fixture("hello", [("left", 1), ("right", 1)], revision=2),
+                                 self.fixture("left", [("shared", 1)]),
+                                 self.fixture("right", [("shared", 1)]), self.fixture("shared", [])])
+        requests.clear()
+        self.cli("auto-update", "check", error="exact package dependency")
+        self.assertEqual(sum(path.startswith("/pool/") for path in requests), 1)
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.cli("auto-update", "enable", app, "--install-missing")
+        requests.clear()
+        self.cli("auto-update", "check")
+        downloads = [path for path in requests if path.startswith("/pool/")]
+        self.assertEqual(len(downloads), 4)
+        self.assertEqual(len(set(downloads)), 4)
+        installed = self.cli("list")
+        self.assertIn("example.hello\t1.0.0-2", installed)
+        for name in ("left", "right", "shared"):
+            self.assertIn(f"example.{name}\t1.0.0-1", installed)
+            self.assertIn("disabled", self.cli("auto-update", "status", "example." + name))
+        self.assertIn("missing dependencies enabled", self.cli("auto-update", "status", app))
+        self.cli("remove", "example.shared", error="dependency")
+        self.cli("rollback", app)
+        self.assertIn("example.shared", self.cli("list"))
+        self.assertIn("disabled", self.cli("auto-update", "status", app))
+
+    def test_new_dependency_cannot_upgrade_unenrolled_package(self):
+        repo.publish(self.base, [self.fixture("reader", [])])
+        requests = self.allow_missing()
+        self.cli("install", "--repo", "example.reader")
+        repo.publish(self.base, [self.fixture("hello", [("reader", 2)], revision=2),
+                                 self.fixture("reader", [], revision=2)])
+        requests.clear()
+        self.cli("auto-update", "check", error="dependency")
+        self.assertEqual(sum(path.startswith("/pool/") for path in requests), 1)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+
+    def test_new_dependencies_reject_incomplete_conflicting_and_cyclic_pins(self):
+        self.allow_missing()
+        original = self.cli("list")
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2),
+                                 self.fixture("reader", [("missing", 1)])])
+        self.cli("auto-update", "check", error="dependency")
+        self.assertEqual(self.cli("list"), original)
+        repo.publish(self.base, [self.fixture("hello", [("reader", 2)], revision=3),
+                                 self.fixture("reader", [("hello", 3)], revision=2)])
+        self.cli("auto-update", "check", error="dependency")
+        self.assertEqual(self.cli("list"), original)
+        repo.publish(self.base, [self.fixture("hello", [("reader", 3)], revision=4),
+                                 self.fixture("reader", [], revision=3, application="example.hello")])
+        self.cli("auto-update", "check", error="conflicts")
+        self.assertEqual(self.cli("list"), original)
+
+    def test_new_dependency_rejects_another_trusted_signer(self):
+        self.allow_missing()
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2)])
+        other = self.base / "other"
+        repo.initialize(other)
+        self.cli("trust", other / "private/publisher.hex", "Second publisher")
+        for ext in ("pub", "pem"):
+            file = "publisher." + ext
+            shutil.copyfile(other / "private" / file, self.base / "private" / file)
+        repo.publish(self.base, [self.fixture("reader", [])])
+        self.cli("auto-update", "check", error="Dependency publisher differs")
+        self.assertNotIn("example.reader", self.cli("list"))
+        self.assertIn("example.hello\t1.0.0-1", self.cli("list"))
+
+    def test_new_dependency_respects_opt_out_and_concurrent_install(self):
+        waiting = threading.Event()
+        release = threading.Event()
+        selected = None
+
+        def pause(path):
+            if path == selected:
+                waiting.set()
+                release.wait(timeout=12)
+
+        self.allow_missing(pause)
+        archive = self.fixture("reader", [])
+        selected = "/pool/" + hashlib.sha256(archive.read_bytes()).hexdigest() + ".srvpkg"
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2), archive])
+        for action in ("opt-out", "install"):
+            waiting.clear()
+            release.clear()
+            self.cli("auto-update", "enable", "example.hello", "--install-missing")
+            with subprocess.Popen([repo.OS / "build/tools/srvpkg-host", "auto-update", "check"],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    self.assertTrue(waiting.wait(timeout=6))
+                    if action == "opt-out":
+                        self.cli("auto-update", "enable", "example.hello")
+                    else:
+                        self.cli("install", archive)
+                finally:
+                    release.set()
+                _, stderr = proc.communicate(timeout=6)
+                self.assertNotEqual(proc.returncode, 0, stderr)
+                self.assertIn("disabled during download" if action == "opt-out" else "conflicts", stderr)
+            self.assertIn("example.hello\t1.0.0-1", self.cli("list"))
+            if action == "opt-out":
+                self.assertNotIn("example.reader", self.cli("list"))
+        self.assertIn("example.reader", self.cli("list"))
+
+    def test_new_dependency_group_recovers_before_first_install_marker(self):
+        self.allow_missing()
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2),
+                                 self.fixture("reader", [])])
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        blocker = store / ".package-group.pending"
+        blocker.mkdir()
+        self.cli("auto-update", "check", error="storage")
+        self.assertNotIn("example.reader", self.cli("list"))
+        self.assertIn("example.hello\t1.0.0-1", self.cli("list"))
+        blocker.rmdir()
+        self.cli("clean")
+        self.cli("auto-update", "check")
+        # Recreate an interruption immediately before the new app's marker.
+        names = ("example.hello", "example.reader")
+        journal = store / ".package-group"
+        record = struct.pack("<I", len(names))
+        for name in names:
+            path = store / name / "active"
+            record += struct.pack("64s40s40s", name.encode(), *path.read_bytes().splitlines())
+        journal.write_bytes(record.ljust(4 + 16 * 144, b"\0"))
+        path.unlink()
+        self.assertIn("example.reader", self.cli("list"))
+        self.cli("clean")
+        self.assertFalse(journal.exists())
+        self.assertTrue(path.is_file())
+        self.assertIn("example.reader", self.cli("list"))
+
     def enroll_pair(self, before_get=None):
         repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
         _, requests = self.installed_mirror(before_get)

@@ -196,8 +196,8 @@ refresh and update all enrolled apps immediately. Confirm the result with
 `srvpkg list`. Use `srvpkg auto-update disable example.hello` to opt out.
 
 The client requires a newer release, the same application ID and trusted
-publisher key, and satisfied exact dependencies. New packages require
-manual installation. Enrolled apps can move together when exact pins
+publisher key, and satisfied exact dependencies. Installing missing
+packages requires a separate opt-in. Enrolled apps can move together when exact pins
 change. Rolling back suspends updates for that app until you opt
 in again. A plain `srvpkg auto-refresh check` only refreshes metadata.
 
@@ -255,6 +255,49 @@ srvpkg rollback --group example.hello example.postcard
 The updater activates the pair together. An incompatible third app or
 missing opt-in keeps the original pair active. Run `make vm-dependency-updates`
 to exercise the scheduled upgrade and group rollback in QEMU.
+
+### Install missing dependencies automatically
+
+Run `make vm-missing-dependencies` for a disposable desktop test. It starts
+with standalone Postcard, upgrades it at login, launches the new release
+using Hello's greeting, then rolls back and removes the unused dependency.
+
+For a manual demonstration, start with a fresh mirror and profile. After
+initializing the mirror and its certificate, publish only standalone
+Postcard. Use a new mirror because published revisions are immutable.
+
+```sh
+.venv/bin/python repo.py postcard --standalone
+.venv/bin/python repo.py publish build/postcard-1.0.0-1.srvpkg
+.venv/bin/python repo.py serve --https
+```
+
+Configure the HTTPS source and trust the publisher as above. In the guest,
+install Postcard and opt in to missing dependency installation.
+
+```sh
+srvpkg install --repo example.postcard
+srvpkg auto-refresh enable
+srvpkg auto-update enable example.postcard --install-missing
+srvpkg auto-update status example.postcard
+```
+
+In a second host terminal, publish Hello and a Postcard upgrade that
+requires it.
+
+```sh
+.venv/bin/python repo.py hello
+.venv/bin/python repo.py postcard --revision 2 --hello-revision 1
+.venv/bin/python repo.py publish build/hello-1.0.0-1.srvpkg build/postcard-1.0.0-2.srvpkg
+```
+
+Run `srvpkg auto-update check` in the guest or wait for the next desktop
+check. Use `srvpkg list` to confirm both releases. Missing dependencies
+must match exact pins and the requesting publisher's trusted key. The
+updater installs them without enrolling them for future upgrades.
+Rolling back Postcard leaves Hello installed. Run
+`srvpkg auto-update enable example.postcard` without the flag to allow
+only upgrades of already installed packages.
 
 ### Publish an upgrade
 

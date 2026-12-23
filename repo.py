@@ -76,10 +76,14 @@ def package_tool(*args):
     return subprocess.check_output([sys.executable, OS / "tools/srvpkg.py", *args], cwd=OS)
 
 
-def build_app(base, name, revision, *, hello_revision=None):
+def build_app(base, name, revision, *, hello_revision=None, standalone=False):
     assets = HERE / "packages" / name
     recipe = json.loads((assets / "recipe.json").read_bytes())
     recipe["revision"] = revision
+    if standalone:
+        if name != "postcard" or hello_revision is not None:
+            raise ValueError("standalone Postcard cannot pin Hello")
+        recipe["requires"] = []
     if hello_revision is not None:
         if name != "postcard" or not 1 <= hello_revision <= 2147483647:
             raise ValueError("expected a positive Hello revision for Postcard")
@@ -99,9 +103,13 @@ def build_app(base, name, revision, *, hello_revision=None):
         shutil.copyfile(executable, binary)
         binary.chmod(0o755)
         subprocess.run([sys.executable, OS / "tools/pack_runtime_elf.py", binary.parent], check=True)
-        if name == "hello":
+        if name == "hello" or standalone:
             (contents / "resources").mkdir()
-            shutil.copyfile(assets / "greeting.txt", contents / "resources/greeting.txt")
+            greeting = contents / "resources/greeting.txt"
+            if standalone:
+                greeting.write_text("Greetings from Postcard!\n")
+            else:
+                shutil.copyfile(assets / "greeting.txt", greeting)
         shutil.copyfile(assets / "manifest.json", contents / "manifest.json")
         source = work / "recipe.json"
         source.write_text(json.dumps(recipe))
@@ -256,7 +264,9 @@ def main():
         command = commands.add_parser(name, help=f"pack {name} from the cross-build")
         command.add_argument("--revision", type=int, default=1)
         if name == "postcard":
-            command.add_argument("--hello-revision", type=int, help="pin the required Hello revision")
+            dependency = command.add_mutually_exclusive_group()
+            dependency.add_argument("--standalone", action="store_true", help="bundle the greeting without Hello")
+            dependency.add_argument("--hello-revision", type=int, help="pin the required Hello revision")
     commands.add_parser("publish", help="add signed packages or refresh expiry").add_argument("archives", nargs="*", type=Path)
     commands.add_parser("ca-init", help="generate independent development CA update roles")
     commands.add_parser("ca-publish", help="sign a complete CA snapshot").add_argument("bundle", type=Path)
@@ -280,7 +290,8 @@ def main():
             parser.error("run init before tls-init")
         mirror_tls.initialize(base / "private/tls")
     elif args.command in ("hello", "postcard"):
-        build_app(base, args.command, args.revision, hello_revision=getattr(args, "hello_revision", None))
+        build_app(base, args.command, args.revision, hello_revision=getattr(args, "hello_revision", None),
+                  standalone=getattr(args, "standalone", False))
     elif args.command == "publish":
         publish(base, [p.resolve() for p in args.archives])
     else:
