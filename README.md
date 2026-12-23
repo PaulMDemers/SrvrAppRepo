@@ -158,6 +158,31 @@ srvapp run example.hello -- --check
 `download` is optional and requires a new output path. Installation by ID
 fetches the package directly. The expected greeting is `Hello from SrvrOS!`.
 
+### Use several sources
+
+Keep a separate root, TLS setting, catalog and rollback floor per source.
+The original source is `default`. Name up to 16 sources per profile with
+1–31 lowercase letters, digits or hyphens starting with a letter. For
+example, with a second mirror on port 9443 and its own bootstrap files, run the following commands.
+
+```sh
+srvpkg --source extras update https://10.0.2.2:9443 /fat/extras/root.json /fat/extras/ca.pem
+srvpkg sources
+srvpkg update --all
+srvpkg search --all hello
+srvpkg --source extras plan example.hello
+srvpkg --source extras install --repo example.hello
+```
+
+Trust the application publisher independently. Only the selected catalog
+supplies downloads for a plan or upgrade. Omit the prefix to select
+`default`. Package IDs, holds and installed releases are profile-wide.
+Use the prefix with `auto-refresh` and `auto-update` too. Enabling a
+package selects its sole automatic update source. The worker checks each
+configured automatic source in name order. Run `srvpkg auto-update check
+--all` to exercise this pass manually. A failed mirror leaves its cache
+intact and the other checks continue. The command reports partial failure.
+
 ### Use a mirror trusted by SrvrOS
 
 For an HTTPS mirror whose certificate chains to the system bundle, transfer
@@ -740,7 +765,7 @@ Keep other builds and VM harnesses out of the shared checkout during the run.
 ## Scope
 
 This is a local development mirror. The native client supports one pinned
-root and one HTTPS origin per profile, canonical compact TUF
+root and one HTTPS origin per source, canonical compact TUF
 1.0.31 metadata, one Ed25519 key per role, and up to 128 current releases in
 a 64 KiB index. It checks expiry and generation rollback using the stored
 catalog. HTTPS supports DNS names and IPv4, TLS 1.2 and 1.3, and either
