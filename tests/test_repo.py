@@ -2458,6 +2458,86 @@ class RepositoryTest(unittest.TestCase):
         self.cli("install", "--repo", "example.postcard")
         self.assertIn("Checked 2 package(s)", self.cli("check"))
 
+    def test_root_rotation_chains_and_reenrollment(self):
+        url, requests = self.installed_mirror()
+        self.cli("auto-refresh", "enable")
+        self.cli("auto-update", "enable", "example.hello")
+        opt = ("--source", "extras")
+        self.cli(*opt, "update", url, self.root, self.base / "private/tls/ca.pem")
+        for _ in range(2):
+            repo.publish(self.base, [], rotate=True)
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        repo.check(self.base)
+        self.cli("update", error="timestamp")
+        requests.clear()
+        self.cli("rotate-root", "3")
+        self.assertEqual(requests[:2], ["/metadata/2.root.json", "/metadata/3.root.json"])
+        self.assertIn("Root version: 3", self.cli("source"))
+        self.assertIn("Root version: 1", self.cli(*opt, "source"))
+        self.cli("rotate-root", "2", error="newer root")
+        self.cli("update", url, self.root, self.base / "private/tls/ca.pem", error="pinned root")
+        self.assertIn("disabled", self.cli("auto-refresh", "status"))
+        self.cli("auto-refresh", "enable")
+        self.assertIn("disabled", self.cli("auto-update", "status", "example.hello"))
+        self.cli("auto-update", "enable", "example.hello")
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-2", self.cli("list"))
+        cache = self.base / "tuf"
+        cache.mkdir()
+        client = Updater(str(cache), self.origin + "/metadata/", target_base_url=self.origin + "/",
+                         bootstrap=self.root.read_bytes())
+        client.refresh()
+        self.switch_profile()
+        self.cli("update", self.origin, self.base / "private/roles-3/root.json")
+        self.assertIn("Root version: 3", self.cli("source"))
+
+    def test_root_rotation_preserves_generation_floor(self):
+        self.cli("update", self.origin, self.root)
+        repo.publish(self.base, [], rotate=True)
+        roles = self.base / "private/roles-2"
+        targets = repo.Metadata.from_bytes((self.metadata / "targets.json").read_bytes()).signed.targets
+        for name, data in repo.sign_metadata(roles, 1, targets, None):
+            (self.metadata / (name + ".json")).write_bytes(data)
+        self.cli("rotate-root", "2", error="rollback")
+        self.cli("update", error="Retry rotate-root")
+        repo.publish(self.base, [])
+        self.cli("rotate-root", "2")
+        self.assertIn("Generation: 3", self.cli("source"))
+
+    def test_root_rotation_rejects_bad_signatures_and_gaps(self):
+        self.cli("update", self.origin, self.root)
+        repo.publish(self.base, [], rotate=True)
+        path = self.metadata / "2.root.json"
+        original = path.read_bytes()
+        for index in (0, 1):
+            damaged = json.loads(original)
+            damaged["signatures"][index]["sig"] = "00" * 64
+            path.write_text(json.dumps(damaged, separators=(",", ":")))
+            self.cli("rotate-root", "2", error="Invalid repository root transition")
+            self.assertIn("Root version: 1", self.cli("source"))
+        for version in ("0", "-1", "02", "2x", "66"):
+            self.cli("rotate-root", version, error="newer root")
+        repo.publish(self.base, [], rotate=True)
+        path.write_bytes((self.metadata / "3.root.json").read_bytes())
+        self.cli("rotate-root", "3", error="Invalid repository root transition")
+        path.write_bytes(original)
+        third = self.metadata / "3.root.json"
+        contents = third.read_bytes()
+        third.unlink()
+        self.cli("rotate-root", "3", error="Root download failed")
+        self.assertIn("Pending root version 2", self.cli("source", error="Retry rotate-root"))
+        self.cli("search", "hello", error="Retry rotate-root")
+        self.cli("update", self.origin, self.root, error="Retry rotate-root")
+        third.write_bytes(contents)
+        timestamp = self.metadata / "timestamp.json"
+        valid = timestamp.read_bytes()
+        timestamp.write_bytes(b"{}")
+        self.cli("rotate-root", "3", error="timestamp")
+        self.assertIn("Pending root version 3", self.cli("source", error="Retry rotate-root"))
+        timestamp.write_bytes(valid)
+        self.cli("rotate-root", "3")
+        self.assertIn("Root version: 3", self.cli("source"))
+
     def test_reference_client(self):
         cache = self.base / "tuf"
         cache.mkdir()
