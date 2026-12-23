@@ -13,15 +13,19 @@ def require(condition, message):
         raise ValueError(message)
 
 
-ROLES = (("root", "1.root", Root, 4096),
-         ("timestamp", "timestamp", Timestamp, 2048),
+ROLES = (("timestamp", "timestamp", Timestamp, 2048),
          ("snapshot", "snapshot", Snapshot, 2048),
          ("targets", "targets", Targets, 65536))
 
 
-def read_metadata(metadata):
+def root_history(version):
+    require(type(version) is int and 1 <= version <= 65, "invalid root version")
+    return [("root", f"{i}.root", Root, 4096) for i in range(1, version + 1)]
+
+
+def read_metadata(metadata, version=1):
     documents = {}
-    for _, name, _, limit in ROLES:
+    for _, name, _, limit in (*root_history(version), *ROLES):
         path = metadata / (name + ".json")
         require(path.is_file() and not path.is_symlink() and path.stat().st_size <= limit,
                 f"missing, linked or oversized {name}.json")
@@ -33,21 +37,28 @@ def verified_targets(documents, pinned_root, catalog, now=None):
     """Check the signed metadata against the local root and reserved generation."""
     now = now or datetime.now(timezone.utc)
     roles = {}
-    for role, name, kind, limit in ROLES:
+    roots = root_history(catalog.get("root_version", 1))
+    for role, name, kind, limit in (*roots, *ROLES):
         data = documents[name]
         require(len(data) <= limit, f"oversized {name}.json")
-        if role == "root":
+        if name == "1.root":
             require(data == pinned_root, "public root differs from the pinned root")
         try:
             document = Metadata.from_bytes(data)
             require(isinstance(document.signed, kind), f"wrong role in {name}.json")
             require(document.to_bytes(JSONSerializer(compact=True)) == data, f"noncompact {role} metadata")
+            if role == "root" and "root" in roles:
+                require(len(document.signatures) == 2, "expected two root signatures")
+                roles["root"].verify_delegate("root", document.signed_bytes, document.signatures)
+                require(roles["root"].roles["root"].keyids != document.signed.roles["root"].keyids,
+                        "root key did not change")
             roles[role] = document.signed
             roles["root"].verify_delegate(role, document.signed_bytes, document.signatures)
         except RepositoryError as exc:
             raise ValueError(f"invalid {role} metadata: {exc}") from exc
-        require(not document.signed.is_expired(now), f"expired {role} metadata")
-        expected = 1 if role == "root" else catalog["version"]
+        if role != "root" or name == roots[-1][1]:
+            require(not document.signed.is_expired(now), f"expired {role} metadata")
+        expected = int(name.split(".")[0]) if role == "root" else catalog["version"]
         require(document.signed.version == expected, f"{role} version differs from publisher state")
     require(set(roles["snapshot"].meta) == {"targets.json"}, "unexpected snapshot entries")
     for role, link in (("snapshot", roles["timestamp"].snapshot_meta),

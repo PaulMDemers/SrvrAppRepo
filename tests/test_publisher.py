@@ -76,6 +76,35 @@ class PublisherTest(unittest.TestCase):
         repo.publish(self.base, [], strict=True)
         repo.check(self.base)
 
+    def test_root_rotation_preserves_history_and_signer(self):
+        repo.publish(self.base, [self.first])
+        publisher = (self.state / "publisher.hex").read_bytes()
+        repo.publish(self.base, [], rotate=True)
+        repo.publish(self.base, [], rotate=True)
+        repo.publish(self.base, [], strict=True)
+        self.assertEqual((self.state / "publisher.hex").read_bytes(), publisher)
+        metadata = self.public / "metadata"
+        export = self.base / "export"
+        repo.export(self.base, export)
+        self.assertEqual({f.name for f in (export / "metadata").glob("*.root.json")},
+                         {"1.root.json", "2.root.json", "3.root.json"})
+        for name in repo.ROLES:
+            old = self.state / (name + ".pem")
+            self.assertNotEqual(old.read_bytes(), (self.state / "roles-2" / old.name).read_bytes())
+        (metadata / "2.root.json").unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            repo.check(self.base)
+        repo.publish(self.base, [])
+        repo.check(self.base)
+
+    def test_root_rotation_requires_the_current_signer(self):
+        repo.publish(self.base, [self.first])
+        (self.state / "root.pem").write_bytes((self.state / "targets.pem").read_bytes())
+        before = self.snapshot()
+        with self.assertRaisesRegex(ValueError, "invalid root"):
+            repo.publish(self.base, [], rotate=True)
+        self.assertEqual(self.snapshot(), before)
+
     def test_strict_checks_new_metadata_before_publication(self):
         repo.publish(self.base, [self.first])
         (self.state / "targets.pem").write_bytes((self.state / "timestamp.pem").read_bytes())

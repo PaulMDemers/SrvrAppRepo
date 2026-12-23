@@ -39,17 +39,21 @@ def replace(path, data):
         os.replace(temporary, path)
 
 
+def role_signer(state, role):
+    key = (state / (role + ".pem")).read_bytes()
+    return CryptoSigner(serialization.load_pem_private_key(key, password=None))
+
+
 def signed(role, state):
-    key = (state / (role.type + ".pem")).read_bytes()
-    signer = CryptoSigner(serialization.load_pem_private_key(key, password=None))
+    signer = role_signer(state, role.type)
     metadata = Metadata(role)
     metadata.sign(signer)
     return metadata.to_bytes(SERIALIZER)
 
 
-def initialize_keys(state, roles):
+def initialize_keys(state, roles, version=1, previous=None):
     state.mkdir(mode=0o700, parents=True)
-    root = Root(consistent_snapshot=False, expires=datetime.now(timezone.utc) + timedelta(days=365))
+    root = Root(version=version, consistent_snapshot=False, expires=datetime.now(timezone.utc) + timedelta(days=365))
     for name in roles:
         key = Ed25519PrivateKey.generate()
         with (state / (name + ".pem")).open("xb") as stream:
@@ -62,7 +66,15 @@ def initialize_keys(state, roles):
                 serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
         else:
             root.add_key(CryptoSigner(key).public_key, name)
-    (state / "root.json").write_bytes(signed(root, state))
+    metadata = Metadata(root)
+    metadata.sign(role_signer(state, "root"))
+    if previous is not None:
+        metadata.sign(role_signer(previous, "root"), append=True)
+    (state / "root.json").write_bytes(metadata.to_bytes(SERIALIZER))
+
+
+def role_directory(state, version):
+    return state if version == 1 else state / f"roles-{version}"
 
 
 def initialize(base):
@@ -159,7 +171,8 @@ def import_package(state, pool, filename):
 def sign_metadata(state, version, targets, now):
     now = now or datetime.now(timezone.utc)
     root = (state / "root.json").read_bytes()
-    if Metadata.from_bytes(root).signed.is_expired(now):
+    pinned = Metadata.from_bytes(root).signed
+    if pinned.is_expired(now):
         raise ValueError("development root expired")
     index = signed(Targets(version, expires=now + timedelta(days=30), targets=targets), state)
     if len(index) > 65536:
@@ -168,7 +181,7 @@ def sign_metadata(state, version, targets, now):
                                meta={"targets.json": MetaFile.from_data(version, index, ["sha256"])}), state)
     timestamp = signed(Timestamp(version, expires=now + timedelta(days=1),
                                  snapshot_meta=MetaFile.from_data(version, snapshot, ["sha256"])), state)
-    return (("1.root", root), ("targets", index), ("snapshot", snapshot), ("timestamp", timestamp))
+    return ((f"{pinned.version}.root", root), ("targets", index), ("snapshot", snapshot), ("timestamp", timestamp))
 
 
 def ca_publish(base, bundle, now=None):
@@ -233,6 +246,7 @@ def read_catalog(state):
     if (not isinstance(catalog, dict) or type(catalog.get("version")) is not int or catalog["version"] < 0
             or not isinstance(catalog.get("packages"), dict)):
         raise ValueError("invalid publisher catalog")
+    mirror_check.root_history(catalog.get("root_version", 1))
     retired = catalog.get("withdrawn", {})
     if not isinstance(retired, dict) or retired.keys() & catalog["packages"].keys():
         raise ValueError("inconsistent withdrawal records")
@@ -286,7 +300,11 @@ def check(base, export_tree=None):
     with (state / "publish.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH)
         catalog = read_catalog(state)
-        documents = mirror_check.read_metadata(public / "metadata")
+        current = catalog.get("root_version", 1)
+        documents = mirror_check.read_metadata(public / "metadata", current)
+        for v in range(1, current + 1):
+            if documents[f"{v}.root"] != (role_directory(state, v) / "root.json").read_bytes():
+                raise ValueError("public root differs from publisher state")
         targets = mirror_check.verified_targets(documents, (state / "root.json").read_bytes(), catalog)
         if export_tree is not None:
             (export_tree / "pool").mkdir()
@@ -314,7 +332,7 @@ def export(base, destination):
     print(f"Exported verified application mirror to {destination}")
 
 
-def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=()):
+def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(), rotate=False):
     state, public = base / "private", base / "public"
     pool, metadata = public / "pool", public / "metadata"
     with (state / "publish.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=state) as work:
@@ -322,6 +340,12 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
         staged = Path(work)
         catalog = read_catalog(state)
         version = catalog["version"] + 1
+        current = catalog.get("root_version", 1)
+        keys = role_directory(state, current)
+        if rotate:
+            if not catalog["version"] or dry_run or archives or withdraw or current >= 65:
+                raise ValueError("rotate a published catalog separately, up to 64 transitions")
+            strict = True
         packages = catalog["packages"]
         retired = catalog.get("withdrawn", {})
         if withdraw:
@@ -360,9 +384,19 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
                 print(f'{key} {item["version"]}-{item["revision"]}')
             print(f"Would publish generation {version} with {len(packages)} package(s).")
             return
-        documents = sign_metadata(state, version, targets, now)
+        # Stage the complete replacement before reserving the new generation.
+        # Only catalog.json selects the active set of role keys.
+        if rotate:
+            replacement = staged / "roles"
+            initialize_keys(replacement, ROLES, current + 1, keys)
+            keys = replacement
+            current += 1
+            catalog["root_version"] = current
+        history = [(f"{v}.root", (role_directory(state, v) / "root.json").read_bytes())
+                   for v in range(1, current)]
+        documents = [*history, *sign_metadata(keys, version, targets, now)]
         catalog["version"] = version
-        if strict:
+        if strict or current > 1:
             mirror_check.verified_targets(dict(documents), (state / "root.json").read_bytes(), catalog)
         for directory in (pool, metadata):
             directory.mkdir(parents=True, exist_ok=True)
@@ -370,11 +404,19 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
             name = mirror_check.archive_name(target)
             if (staged / name).exists() and not (pool / name).exists():
                 os.link(staged / name, pool / name)
+        if rotate:
+            destination = role_directory(state, current)
+            if destination.exists() or destination.is_symlink():
+                raise ValueError("uncommitted role directory exists, inspect before retrying")
+            keys.rename(destination)
         # Reserve this version before exposing it. After interruption a fresh
         # publish can skip a version but must never reuse it for different bytes.
         replace(state / "catalog.json", json.dumps(catalog).encode())
         for name, data in documents:
             replace(metadata / (name + ".json"), data)
+        if rotate:
+            root = destination / "root.json"
+            print(f"Root version {current} at {root} SHA256 {hashlib.sha256(root.read_bytes()).hexdigest()}")
         print(f"Published generation {version} with {len(packages)} package(s) in {public}")
 
 
@@ -382,6 +424,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=HERE / "build")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("rotate-root", help="replace all four app metadata keys and publish a signed transition")
     commands.add_parser("init", help="generate local development keys once")
     for name in ("hello", "postcard"):
         command = commands.add_parser(name, help=f"pack {name} from the cross-build")
@@ -410,6 +453,8 @@ def main():
     base = args.base.resolve()
     if args.command == "init":
         initialize(base)
+    elif args.command == "rotate-root":
+        publish(base, [], rotate=True)
     elif args.command == "ca-init":
         initialize_keys(base / "private/ca", ROLES)
     elif args.command == "ca-publish":

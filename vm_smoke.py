@@ -107,6 +107,8 @@ srvpkg list || exit 1
 srvapp run example.hello -- --check || exit 1
 echo repository-rollback-ok
 """
+    if not system:
+        second = second.replace("srvpkg update", "srvpkg rotate-root 2 || exit 1\nsrvpkg source || exit 1\nsrvpkg update")
     if background:
         # The test policy lives only in the disposable boot archive. Generate
         # a paired system disk with the same service default as a policy build.
@@ -515,9 +517,11 @@ def exercise(base, origin, system, automatic, background, catalog):
                 public = repo.OS / "initramfs/etc/ssl/certs/ca-certificates.crt"
                 bundle.write_bytes(public.read_bytes() + (base / "private/tls/ca.pem").read_bytes())
                 repo.ca_publish(base, bundle)
+            if not system:
+                repo.publish(base, [], rotate=True)
             repo.publish(base, [repo.hello(base, 2)])
             send("run /fat/bin/sh /fat/repo/second.sh", b"repository-rollback-ok", b"example.hello\t1.0.0-2",
-                 b"Activated system CA generation 2." if automatic else b"Repository generation 2:",
+                 b"Activated system CA generation 2." if automatic else b"Repository generation 2:" if system else b"Root version: 2",
                  b"Activated example.hello 1.0.0-1", b"Bundle resource: Hello from SrvrOS!")
         finally:
             vm.terminate()

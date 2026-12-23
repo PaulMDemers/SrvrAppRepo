@@ -183,6 +183,46 @@ configured automatic source in name order. Run `srvpkg auto-update check
 --all` to exercise this pass manually. A failed mirror leaves its cache
 intact and the other checks continue. The command reports partial failure.
 
+### Rotate catalog signing keys
+
+Start with a published catalog that passes strict package and dependency
+checks. Back up the private state securely. On the publisher run
+
+```sh
+.venv/bin/python repo.py rotate-root
+.venv/bin/python repo.py check
+```
+
+This replaces all four TUF application metadata keys, signs the next
+versioned root with both generations of the root key, and republishes
+the same packages with a higher generation. The app publisher key,
+HTTPS credentials and system CA update roles are independent. The
+publisher retains the initial root at `private/root.json`, subsequent
+roots at `private/roles-N/root.json` and the full public chain under
+`metadata/`. Keep the public roots for offline checks and exports.
+Retire old private role keys securely after checking the transition.
+Only the key set selected by `private/catalog.json` signs new metadata.
+If a publication stops after reservation, repeat `publish --strict` to
+refresh that generation. Inspect any uncommitted role directory before
+retrying a rotation.
+
+For a new profile, transfer only the latest public root through a trusted
+channel. For an existing profile, communicate the new version and SHA-256
+independently. To follow two transitions from version 1, run
+
+```sh
+srvpkg rotate-root 3
+srvpkg source
+```
+
+Add `--source NAME` before the command for a named source. Each accepted
+step retires the previous catalog. Retry the same command if interrupted.
+Check the new fingerprint before renewing refresh and update permissions.
+This development mirror supports 64 transitions and uses one key per role.
+The native client requires an explicit version and retains the catalog
+generation floor across key changes. See the
+[TUF root update procedure](https://theupdateframework.github.io/specification/latest/#update-root).
+
 ### Use a mirror trusted by SrvrOS
 
 For an HTTPS mirror whose certificate chains to the system bundle, transfer
@@ -773,7 +813,7 @@ system trust or an explicit PEM CA file up to 8 KiB. The client saves
 that choice with the catalog and refuses subsequent HTTP downgrades. For older local HTTP fixtures, use
 `repo.py serve` on port 8080 and a separate test profile. The native client
 resolves exact dependencies within a limit of 16 downloads and 64 MiB of
-expanded archives. TUF root rotation, delegations, version ranges and
+expanded archives. Delegations, version ranges and
 system installation remain open.
 The development publisher keeps all roles on one host. Separate key custody,
-trusted time and a rotation procedure are prerequisites for public operation.
+trusted time and an operational key recovery procedure are prerequisites for public operation.
