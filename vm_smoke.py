@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import select
+import signal
 import shutil
 import subprocess
 import sys
@@ -630,13 +631,14 @@ def live_system(base, power=False):
     iso = system_iso(base, None, live=True, power=power)
     if power:
         iso = iso.rename(base / "pinned.iso")
-        boot(base, disk, iso, live="cut-before")
+        boot(base, disk, iso, live="cut-staged")
         # A failed recovery must leave the journal for the next trusted boot.
         unpinned = system_iso(base, None, live=True, omit_key=True)
         boot(base, disk, unpinned, live="blocked")
+        boot(base, disk, iso, live="cut-before")
         boot(base, disk, iso, live="cut-after")
         boot(base, disk, iso, live="confirm")
-        print("PASS: forced QEMU power cuts before and after live catalog commit")
+        print("PASS: forced QEMU power cuts during staging and on both sides of live catalog commit")
         return
     for phase in ("install", "restore"):
         boot(base, disk, iso, live=phase)
@@ -661,8 +663,8 @@ def live_commands(base, send, phase, startup):
             raise RuntimeError("untrusted boot did not hold startup services")
         send(tool + "recover", b"no valid system publisher key", b"exited status=1")
         return
-    if phase in ("cut-before", "cut-after", "confirm"):
-        if phase == "cut-before":
+    if phase in ("cut-staged", "cut-before", "cut-after", "confirm"):
+        if phase == "cut-staged":
             send(tool + "install /fat/repo/first.srvpkg", b"generation 1.", ok)
         else:
             recovered = startup.find(b"init: system package recovery complete")
@@ -750,9 +752,10 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
                     output.extend(data)
                     sys.stdout.buffer.write(data)
                     sys.stdout.flush()
-                    if cut and b"catalog power cut ready" in output:
+                    if cut and b"package power cut ready" in output:
                         vm.kill()
-                        vm.wait(timeout=10)
+                        if vm.wait(timeout=10) != -signal.SIGKILL:
+                            raise RuntimeError("QEMU was not killed at the requested stop point")
                         return
                     if desktop and b"catalog verified." in output and b"deskd: commit" in output:
                         for key in ("f10", "end", "ret"):

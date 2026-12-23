@@ -20,7 +20,7 @@ class Quiet(SimpleHTTPRequestHandler):
         pass
 
 
-class LiveTest(unittest.TestCase):
+class LiveFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -56,6 +56,8 @@ class LiveTest(unittest.TestCase):
             self.assertGreater(result.returncode, 0, output)
         return output
 
+
+class LiveTest(LiveFixture):
     def test_live_install_upgrade_rollback_remove(self):
         self.assertIn("Verified example.system-hello", self.client("verify", self.first))
         self.assertIn("Install example.system-hello", self.client("plan", self.first))
@@ -270,6 +272,27 @@ class LiveTest(unittest.TestCase):
                           "--sign-key", self.base / "private/publisher.pem")
         return package
 
+    def test_shared_directory_recovery(self):
+        dep = self.data_package("example.core", "share/sample/core")
+        pin = dict(id="example.core", version="1.0.0", revision=2)
+        parent = self.data_package("example.manual", "share/sample/manual", [pin])
+        self.client("install", dep, parent)
+        changed = self.data_package("example.manual", "share/sample/manual", [pin], revision=3)
+        self.client("install", changed, interrupt="pending")
+        directory = self.volume / "share/sample"
+        stage = directory / ".srvpkg-live.tmp"
+        stage.write_bytes(b"incomplete")
+        (directory / "notes").write_text("local")
+        self.client("recover")
+        self.assertFalse(stage.exists())
+        self.assertEqual((directory / "notes").read_text(), "local")
+        self.assertIn("example.manual 1.0.0-2", self.client("check"))
+        self.client("install", changed, interrupt="pending")
+        stage.symlink_to(directory / "notes")
+        self.client("recover", ok=False)
+        self.assertTrue(stage.is_symlink())
+        self.assertEqual((directory / "notes").read_text(), "local")
+
     def test_live_graph(self):
         dep = self.data_package("example.core", "share/sample/core")
         pin = dict(id="example.core", version="1.0.0", revision=1, before_version="1.0.0", before_revision=4)
@@ -366,6 +389,33 @@ class LiveTest(unittest.TestCase):
         self.client("update", ok=False)
         self.client("search", ok=False)
         self.assertIn("1.0.0-2", self.client("check"))
+
+    def test_remote_dependency_recovery_offline(self):
+        dep = self.data_package("example.core", "share/sample/core")
+        pin = dict(id="example.core", version="1.0.0", revision=2)
+        parent = self.data_package("example.manual", "share/sample/manual", [pin])
+        self.mirror(parent, dep)
+        self.client("update")
+        self.client("install", "--repo", "example.manual", interrupt="payload")
+        self.policy.unlink()
+        self.client("recover", interrupt="withdrawn")
+        self.client("recover")
+        self.assertIn("generation 0.", self.client("check"))
+        for name in ("core", "manual"):
+            self.assertFalse((self.volume / "share/sample" / name).exists())
+        self.provision()
+        self.client("install", "--repo", "example.manual", interrupt="active")
+        self.policy.unlink()
+        self.client("recover")
+        checked = self.client("check")
+        for name in ("core", "manual"):
+            self.assertIn(f"example.{name} 1.0.0-2", checked)
+        self.client("rollback", interrupt="applied")
+        self.client("recover")
+        self.assertEqual(self.client("check"), checked)
+        self.client("rollback", interrupt="active")
+        self.client("recover")
+        self.assertNotIn("example.", self.client("check"))
 
     def test_remote_system_dependencies(self):
         dep = self.data_package("example.core", "share/sample/core")
