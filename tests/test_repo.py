@@ -136,6 +136,58 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("1.0.0-3", self.cli(*opt, "search", "hello"))
         self.assertIn("1.0.0-1", self.cli("search", "hello"))
 
+    def review_while(self, package, count, change, error):
+        tool = repo.OS / "build/tests/package-browser-host"
+        with subprocess.Popen([tool, "default", package], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=self.env) as browser:
+            try:
+                lines = []
+                while True:
+                    self.assertTrue(select.select([browser.stdout], [], [], 30)[0], "review timed out")
+                    line = browser.stdout.readline()
+                    if not line:
+                        self.fail(f"review failed before confirmation: {browser.stderr.read()}")
+                    if line.startswith(b"Review ready"):
+                        self.assertEqual(line.strip(), f"Review ready {count}".encode())
+                        break
+                    lines.append(line)
+                change()
+                _, stderr = browser.communicate(b"y", timeout=30)
+                self.assertEqual(browser.returncode, 1, lines)
+                self.assertIn(error, stderr.decode())
+            finally:
+                if browser.poll() is None:
+                    browser.kill()
+
+    def test_browser_confirmation_rechecks_catalog(self):
+        self.trust()
+        self.cli("update", self.origin, self.root)
+
+        def advance():
+            repo.publish(self.base, [repo.hello(self.base, 2)])
+            self.cli("update")
+
+        self.review_while("example.hello", 1, advance, "Catalog changed")
+        self.assertNotIn("example.hello", self.cli("list"))
+
+    def test_browser_confirmation_rechecks_dependencies(self):
+        self.trust()
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
+        self.cli("update", self.origin, self.root)
+        self.review_while("example.postcard", 2, lambda: self.cli("install", "--repo", "example.hello"),
+                          "package plan changed")
+        self.assertNotIn("example.postcard", self.cli("list"))
+        self.assertIn("example.hello", self.cli("list"))
+
+    def test_browser_confirmation_rechecks_hold(self):
+        self.trust()
+        self.cli("update", self.origin, self.root)
+        self.cli("install", "--repo", "example.hello")
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.cli("update")
+        self.review_while("example.hello", 1, lambda: self.cli("hold", "example.hello"), "held")
+        self.assertIn("1.0.0-1", self.cli("list"))
+
     def test_offline_cache_graph_without_network(self):
         self.trust()
         repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
