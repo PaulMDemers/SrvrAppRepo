@@ -215,6 +215,12 @@ srvpkg rollback --group example.hello example.postcard || exit 1
 srvpkg auto-update status example.hello || exit 1
 srvpkg auto-update status example.postcard || exit 1
 srvpkg list || exit 1
+srvpkg list --upgradable || exit 1
+srvpkg upgrade --plan example.postcard example.hello || exit 1
+srvpkg upgrade --group example.postcard example.hello || exit 1
+srvpkg check || exit 1
+srvpkg auto-update status example.hello || exit 1
+srvpkg rollback --group example.hello example.postcard || exit 1
 """
         if catalog == "remove":
             verify += """srvpkg mark manual example.hello || exit 1
@@ -388,6 +394,9 @@ def catalog_refresh(base, send, catalog):
              b"example.postcard\t1.0.0-2", b"Postcard from example.hello: Hello from SrvrOS!",
              b"Checked 2 package(s) and 1 active dependency pin(s)", b"Requires: example.hello 1.0.0-2",
              b"Rollback example.postcard 1.0.0-1 requires example.hello 1.0.0-1",
+             b"example.hello\t1.0.0-1\t1.0.0-2\tCandidate", b"Would upgrade example.hello 1.0.0-2.",
+             b"Upgraded example.postcard 1.0.0-2.",
+             b"Upgraded example.hello 1.0.0-2.",
              b"exact package dependency", b"example.hello\t1.0.0-1", b"example.postcard\t1.0.0-1",
              b"Automatic updates for example.hello disabled.",
              b"Automatic updates for example.postcard disabled.", b"catalog-ok")

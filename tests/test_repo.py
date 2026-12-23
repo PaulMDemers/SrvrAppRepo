@@ -510,6 +510,108 @@ class RepositoryTest(unittest.TestCase):
         self.cli("mark", "auto", "example.hello", error="rollback-protected")
         self.assertIn("Rollback: 1.0.0-1", self.cli("show", "example.hello"))
 
+    def test_manual_upgrade_without_automatic_consent(self):
+        _, requests = self.installed_mirror()
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        requests.clear()
+        self.assertIn("No newer releases", self.cli("list", "--upgradable"))
+        self.cli("upgrade", "example.hello", error="newer release")
+        self.assertEqual(requests, [])
+        self.cli("update")
+        self.cli("hold", "example.hello")
+        requests.clear()
+        self.assertIn("Package is held", self.cli("list", "--upgradable"))
+        self.cli("upgrade", "example.hello", error="held")
+        self.cli("unhold", "example.hello")
+        self.assertIn("example.hello\t1.0.0-1\t1.0.0-2\tCandidate", self.cli("list", "--upgradable"))
+        self.assertEqual(requests, [])
+        self.assertIn("Would upgrade example.hello", self.cli("upgrade", "--plan", "example.hello"))
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.cli("upgrade", "example.hello")
+        self.assertIn("example.hello\t1.0.0-2", self.cli("list"))
+        self.assertIn("disabled", self.cli("auto-update", "status", "example.hello"))
+        self.assertIn("disabled", self.cli("auto-refresh", "status"))
+        self.assertIn("ok\tupgrade\texample.hello\t1.0.0-2", self.cli("history"))
+        self.cli("rollback", "example.hello")
+
+    def test_manual_upgrade_group_is_explicit_and_atomic(self):
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
+        self.cli("update", self.origin, self.root)
+        self.trust()
+        self.cli("install", "--repo", "example.postcard")
+        postcard = self.publish_pair(2)
+        self.cli("update")
+        before = self.cli("list")
+        group = ("upgrade", "--group", "example.hello", "example.postcard")
+        home = Path(self.env["HOME"])
+        snapshot = {p: p.read_bytes() for p in home.rglob("*") if p.is_file()}
+        self.cli("upgrade", "--plan", "example.hello", error="dependency")
+        self.assertEqual(self.cli("upgrade", "--plan", *group[2:]).count("Would upgrade"), 2)
+        self.assertEqual(snapshot, {p: p.read_bytes() for p in home.rglob("*") if p.is_file()})
+        self.cli("upgrade", "example.hello", error="dependency")
+        self.cli("upgrade", "--group", "example.hello", "example.hello", error="Duplicate")
+        self.cli("upgrade", "--group", "example.hello", "example.other", error="not active")
+        self.cli("upgrade", "--group", *(["example.hello"] * 17), error="1 to 16")
+        self.cli("hold", "example.postcard")
+        self.cli(*group, error="held")
+        self.cli("unhold", "example.postcard")
+        blob = self.public / "pool" / (hashlib.sha256(postcard.read_bytes()).hexdigest() + ".srvpkg")
+        blob.write_bytes(b"broken")
+        self.cli(*group, error="srvpkg:")
+        self.assertEqual(before, self.cli("list"))
+        blob.write_bytes(postcard.read_bytes())
+        self.cli(*group)
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+        self.assertIn("1.0.0-2\tgroup", self.cli("history", "example.hello"))
+        self.cli("rollback", *group[1:])
+        self.assertEqual(before, self.cli("list"))
+
+    def test_manual_upgrade_preserves_rejection_and_never_adds_dependencies(self):
+        app, _, _, requests = self.upgraded_hello()
+        self.reject_hello_update(app)
+        requests.clear()
+        self.assertIn("suspended", self.cli("list", "--upgradable"))
+        self.cli("upgrade", app.name, error="suspended")
+        self.assertEqual(requests, [])
+        repo.publish(self.base, [self.fixture("hello", [("left", 1)], revision=3), self.fixture("left", [])])
+        self.cli("update")
+        self.cli("upgrade", app.name, error="dependency")
+        self.assertNotIn("example.left", self.cli("list"))
+        self.assertIn("suspended", self.cli("auto-update", "status", app.name))
+
+    def test_manual_upgrade_rechecks_earlier_member_after_download(self):
+        def hold_during_second_download(path):
+            if enabled and path.startswith("/pool/") and len(downloads) < 2:
+                downloads.append(path)
+                if len(downloads) == 2:
+                    self.cli("hold", "example.hello")
+
+        downloads, enabled = [], False
+        self.enroll_pair(hold_during_second_download)
+        self.publish_pair(2)
+        self.cli("update")
+        enabled = True
+        self.cli("upgrade", "--group", "example.hello", "example.postcard", error="held")
+        self.assertEqual(len(downloads), 2)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+
+    def test_manual_upgrade_rejects_catalog_change(self):
+        def change_catalog(path):
+            nonlocal enabled
+            if enabled and path.startswith("/pool/"):
+                enabled = False
+                repo.publish(self.base, [])
+                self.cli("update")
+
+        enabled = False
+        self.installed_mirror(change_catalog)
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.cli("update")
+        enabled = True
+        self.cli("upgrade", "example.hello", error="Catalog changed or expired")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.assertIn("Catalog changed", self.cli("history", "--failed"))
+
     def test_update_plan_uses_only_cached_metadata(self):
         _, requests = self.installed_mirror()
         self.assertIn("Paused", self.cli("auto-update", "plan"))
