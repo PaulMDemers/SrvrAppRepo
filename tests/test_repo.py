@@ -572,12 +572,126 @@ class RepositoryTest(unittest.TestCase):
                                  self.fixture("reader", [("shared", 1)]), self.fixture("shared", [])])
         self.cli("auto-update", "check")
         self.cli("install", self.fixture("other", [("shared", 1)]))
+        self.cli("auto-remove", "enable")
         app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
         (app / (app / "active").read_text().splitlines()[0] / "Contents/manifest.json").unlink()
         self.assertIn("restored", self.broken_launch())
+        installed = self.cli("list")
+        self.assertNotIn("example.reader", installed)
+        self.assertIn("example.shared", installed)
+
+    def reject_hello_update(self, app):
+        self.cli("auto-rollback", "enable", "--coordinated")
+        current, previous = (app / "active").read_text().splitlines()
+        (app / current / "Contents/manifest.json").unlink()
+        self.assertIn("restored", self.broken_launch())
+        self.assertEqual((app / "active").read_text(), previous + "\n\n")
+
+    def test_rollback_removal_is_offline_and_separate_from_cleanup(self):
+        app, reader, requests = self.update_with_dependency()
+        generation = reader / (reader / "active").read_text().splitlines()[0]
         self.cli("auto-remove", "enable")
-        self.assertEqual(self.cli("auto-remove", "check").strip(), "Removed unused dependency example.reader.")
-        self.assertIn("example.shared", self.cli("list"))
+        self.reject_hello_update(app)
+        self.assertFalse((reader / "active").exists())
+        self.assertTrue(generation.exists())
+        self.assertIn("No unused", self.cli("auto-remove", "plan"))
+        self.assertIn("Removed 2 generation(s)", self.cli("clean"))
+        self.assertEqual(requests, [])
+
+    def test_rollback_removal_requires_intact_consent(self):
+        app, reader, _ = self.update_with_dependency()
+        self.cli("auto-remove", "enable")
+        policy = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/auto-remove"
+        policy.write_bytes(b"enabled")
+        self.reject_hello_update(app)
+        self.assertTrue((reader / "active").exists())
+        self.assertIn("example.reader", self.cli("auto-remove", "plan"))
+
+    def test_rollback_removal_keeps_enrolled_dependencies(self):
+        app, reader, _ = self.update_with_dependency()
+        self.cli("auto-update", "enable", "example.reader")
+        self.cli("auto-remove", "enable")
+        self.reject_hello_update(app)
+        self.assertTrue((reader / "active").exists())
+        self.assertIn("enabled", self.cli("auto-update", "status", "example.reader"))
+
+    def test_rollback_removal_defers_running_dependencies(self):
+        app, reader, _ = self.update_with_dependency()
+        executable = reader / (reader / "active").read_text().splitlines()[0] / "sleep"
+        shutil.copy2("/bin/sleep", executable)
+        self.cli("auto-remove", "enable")
+        with subprocess.Popen([executable, "60"]) as running:
+            try:
+                self.reject_hello_update(app)
+                self.assertTrue((reader / "active").exists())
+                self.assertIsNone(running.poll())
+            finally:
+                running.terminate()
+        self.assertIn("Removed unused dependency example.reader.", self.cli("auto-remove", "check"))
+
+    def test_rollback_removal_failure_preserves_recovery(self):
+        app, reader, _ = self.update_with_dependency()
+        for rev in (1, 2):
+            self.cli("install", self.fixture("other", [], revision=rev))
+        other = app.parent / "example.other"
+        previous = (other / "active").read_text().splitlines()[1]
+        entry = other / previous / "Contents/manifest.json"
+        saved = entry.read_bytes()
+        entry.unlink()
+        self.cli("auto-remove", "enable")
+        self.reject_hello_update(app)
+        self.assertTrue((reader / "active").exists())
+        entry.write_bytes(saved)
+        self.assertIn("Removed unused dependency example.reader.", self.cli("auto-remove", "check"))
+
+    def test_rollback_removal_manual_preserves_rollback_pin(self):
+        app, reader, _ = self.update_with_dependency()
+        self.cli("auto-remove", "enable")
+        self.cli("rollback", "example.hello")
+        self.assertTrue((reader / "active").exists())
+        self.assertIn("No unused", self.cli("auto-remove", "plan"))
+        self.assertIn("1.0.0-2", self.cli("rollback", "example.hello"))
+
+    def test_rollback_removal_retries_after_interrupted_publication(self):
+        app, reader, _ = self.update_with_dependency()
+        self.cli("auto-rollback", "enable", "--coordinated")
+        self.cli("auto-remove", "enable")
+        current, previous = (app / "active").read_text().splitlines()
+        # Stop the per-app marker flush after the group rename commits.
+        blocker = app / (".active-" + previous)
+        blocker.mkdir()
+        (app / current / "Contents/manifest.json").unlink()
+        self.assertIn("restored", self.broken_launch())
+        self.assertTrue((app.parent / ".package-group").exists())
+        self.assertTrue((reader / "active").exists())
+        self.assertIn("example.hello\t1.0.0-1", self.cli("list"))
+        blocker.rmdir()
+        self.assertIn("Removed unused dependency example.reader.", self.cli("auto-remove", "check"))
+        self.assertEqual((app / "active").read_text(), previous + "\n\n")
+
+    def test_rollback_removal_sweeps_unused_chain_after_single_rollback(self):
+        self.install_chain()
+        self.cli("remove", "example.both")
+        for revision in (1, 2):
+            self.cli("install", self.fixture("other", [], revision=revision))
+        self.cli("auto-remove", "enable")
+        result = self.cli("rollback", "example.other")
+        self.assertEqual(result.count("Removed unused dependency"), 3)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 1)
+
+    def test_rollback_removal_runs_only_after_successful_group_switch(self):
+        repo.publish(self.base, [self.fixture("extra", []), self.fixture("holder", [("extra", 1)])])
+        self.enroll_pair()
+        self.publish_pair(2)
+        self.cli("auto-update", "check")
+        self.cli("install", "--repo", "example.holder")
+        self.cli("remove", "example.holder")
+        self.cli("auto-remove", "enable")
+        self.cli("rollback", "example.hello", error="dependency")
+        self.assertIn("example.extra", self.cli("list"))
+        result = self.cli("rollback", "--group", "example.hello", "example.postcard")
+        self.assertIn("Removed unused dependency example.extra.", result)
+        self.assertNotIn("example.extra", self.cli("list"))
 
     def test_new_dependency_rollback_restores_multiple_upgrades(self):
         self.enroll_pair()
