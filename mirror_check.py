@@ -90,6 +90,10 @@ def archive_name(target):
     return path.removeprefix("pool/")
 
 
+def release_tuple(item, prefix=""):
+    return (*map(int, item[prefix + "version"].split(".")), item[prefix + "revision"])
+
+
 def graph(manifests):
     """Check the native planner's limits for every fresh install, counting shared nodes once."""
     owners, sizes = {}, {}
@@ -102,8 +106,11 @@ def graph(manifests):
         for pin in item["requires"]:
             dependency = manifests.get(pin["id"])
             release = f'{pin["id"]} {pin["version"]}-{pin["revision"]}'
-            require(dependency and all(dependency[k] == pin[k] for k in ("version", "revision")),
-                    f"{package} requires {release}, which is unavailable")
+            matches = dependency and release_tuple(dependency) == release_tuple(pin)
+            if "before_version" in pin:
+                release += f' up to but excluding {pin["before_version"]}-{pin["before_revision"]}'
+                matches = dependency and release_tuple(pin) <= release_tuple(dependency) < release_tuple(pin, "before_")
+            require(matches, f"{package} requires {release}, which is unavailable")
 
     def visit(package, stack, seen):
         if package in stack:

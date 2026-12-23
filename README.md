@@ -63,7 +63,7 @@ Postcard install. Preview a matching pair, publish it, and verify the result.
   `private/publisher.pub`.
 
 The package checks reject duplicate application IDs, missing or mismatched
-exact requirements, cycles, and fresh installations exceeding 16 downloads
+requirements, cycles, and fresh installations exceeding 16 downloads
 or 64 MiB of expanded archives. Shared dependencies count once per plan.
 A particular profile may still have conflicts with installed applications.
 The checks cover the application catalog, excluding the separate CA mirror
@@ -82,7 +82,7 @@ change before publishing it.
 ```
 
 Withdrawal always enables strict checks. The resulting catalog must have
-at least one application and satisfy all remaining exact pins. Repeat
+at least one application and satisfy all remaining dependencies. Repeat
 `--withdraw ID` for multiple IDs or supply updated archives for other
 packages in the same publication. Restoring a withdrawn ID requires a
 newer release. Back up `private/catalog.json` to preserve that record.
@@ -339,7 +339,7 @@ refresh and update all enrolled apps immediately. Confirm the result with
 `srvpkg list`. Use `srvpkg auto-update disable example.hello` to opt out.
 
 The client requires a newer release, the same application ID and trusted
-publisher key, and satisfied exact dependencies. Installing missing
+publisher key, and satisfied dependencies. Installing missing
 packages requires a separate opt-in. Enrolled apps can move together when exact pins
 change. A manual rollback requires re-enrollment. Automatic recovery
 waits for a newer release. A plain `srvpkg auto-refresh check` only
@@ -467,6 +467,28 @@ member or an incompatible pin prevents automatic group rollback. A
 successful restore suspends automatic updates for the restored packages.
 Each waits for a newer release, and exact pins still have to match.
 
+### Accept a range of releases
+
+The three original dependency fields still pin one release. To allow
+newer releases, add both `before_version` and `before_revision` to the
+signed requirement. The lower bound is inclusive and the upper bound
+exclusive. The client compares the three numeric version components
+and then the revision. For a fresh mirror, try
+
+```sh
+.venv/bin/python repo.py hello --revision 2
+.venv/bin/python repo.py postcard --hello-revision 1 --hello-before 4
+.venv/bin/python repo.py publish --strict build/hello-1.0.0-2.srvpkg build/postcard-1.0.0-1.srvpkg
+```
+
+Postcard accepts Hello 1.0.0 revisions 1 through 3. A compatible installed
+release stays in place during installation unless another new dependency
+requires the catalog release. The selected version must satisfy all parents.
+`srvpkg show example.postcard` and `srvpkg why example.hello` display both
+bounds. The same constraints apply to independent and coordinated upgrades,
+rollback, automatic installation and offline publication checks. Use
+range-aware SrvrOS clients before publishing these packages.
+
 ### Install Postcard with its exact dependency
 
 Postcard uses the active Hello bundle's greeting at launch. Its recipe pins
@@ -592,7 +614,7 @@ requires it.
 
 Run `srvpkg auto-update check` in the guest or wait for the next desktop
 check. Use `srvpkg list` to confirm both releases. Missing dependencies
-must match exact pins and the requesting publisher's trusted key. The
+must match requirements and the requesting publisher's trusted key. The
 updater installs them without enrolling them for future upgrades.
 Rolling back Postcard leaves Hello installed. Run
 `srvpkg auto-update enable example.postcard` without the flag to allow
@@ -812,8 +834,8 @@ catalog. HTTPS supports DNS names and IPv4, TLS 1.2 and 1.3, and either
 system trust or an explicit PEM CA file up to 8 KiB. The client saves
 that choice with the catalog and refuses subsequent HTTP downgrades. For older local HTTP fixtures, use
 `repo.py serve` on port 8080 and a separate test profile. The native client
-resolves exact dependencies within a limit of 16 downloads and 64 MiB of
-expanded archives. Delegations, version ranges and
+resolves exact pins and bounded ranges within a limit of 16 downloads and 64 MiB of
+expanded archives. Delegations and
 system installation remain open.
 The development publisher keeps all roles on one host. Separate key custody,
 trusted time and an operational key recovery procedure are prerequisites for public operation.

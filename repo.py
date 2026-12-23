@@ -89,7 +89,7 @@ def package_tool(*args):
     return subprocess.check_output([sys.executable, OS / "tools/srvpkg.py", *args], cwd=OS)
 
 
-def build_app(base, name, revision, *, hello_revision=None, standalone=False, executable=None):
+def build_app(base, name, revision, *, hello_revision=None, hello_before=None, standalone=False, executable=None):
     assets = HERE / "packages" / name
     recipe = json.loads((assets / "recipe.json").read_bytes())
     recipe["revision"] = revision
@@ -101,6 +101,10 @@ def build_app(base, name, revision, *, hello_revision=None, standalone=False, ex
         if name != "postcard" or not 1 <= hello_revision <= 2147483647:
             raise ValueError("expected a positive Hello revision for Postcard")
         recipe["requires"][0]["revision"] = hello_revision
+    if hello_before is not None:
+        if standalone or name != "postcard" or not (hello_revision or 1) < hello_before <= 2147483647:
+            raise ValueError("expected an exclusive upper Hello revision above the lower bound")
+        recipe["requires"][0].update(before_version="1.0.0", before_revision=hello_before)
     if name == "hello":
         assets = OS / "examples/hello-bundle"
         executable = executable or OS / "build/examples/hello-bundle/hello.elf"
@@ -430,6 +434,7 @@ def main():
         command = commands.add_parser(name, help=f"pack {name} from the cross-build")
         command.add_argument("--revision", type=int, default=1)
         if name == "postcard":
+            command.add_argument("--hello-before", type=int, help="exclusive upper Hello revision for a range")
             dependency = command.add_mutually_exclusive_group()
             dependency.add_argument("--standalone", action="store_true", help="bundle the greeting without Hello")
             dependency.add_argument("--hello-revision", type=int, help="pin the required Hello revision")
@@ -467,7 +472,7 @@ def main():
         mirror_tls.initialize(base / "private/tls")
     elif args.command in ("hello", "postcard"):
         build_app(base, args.command, args.revision, hello_revision=getattr(args, "hello_revision", None),
-                  standalone=getattr(args, "standalone", False))
+                  hello_before=getattr(args, "hello_before", None), standalone=getattr(args, "standalone", False))
     elif args.command == "publish":
         publish(base, [p.resolve() for p in args.archives], strict=args.strict, dry_run=args.dry_run,
                 withdraw=args.withdraw)
