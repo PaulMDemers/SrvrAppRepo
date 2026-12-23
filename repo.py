@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a local, static SrvrOS profile package repository."""
+"""Build a local, static SrvrOS profile or system package repository."""
 import argparse
 from datetime import datetime, timedelta, timezone
 import fcntl
@@ -77,12 +77,20 @@ def role_directory(state, version):
     return state if version == 1 else state / f"roles-{version}"
 
 
-def initialize(base):
+def initialize(base, system=False):
     state = base / "private"
     initialize_keys(state, (*ROLES, "publisher"))
-    (state / "catalog.json").write_text('{"version":0,"packages":{}}')
-    for filename in ("root.json", "publisher.hex"):
+    catalog = {"version": 0, "packages": {}}
+    if system:
+        catalog["scope"] = "system"
+    (state / "catalog.json").write_text(json.dumps(catalog))
+    for filename in ("root.json", "publisher.pub" if system else "publisher.hex"):
         print(filename, "SHA256", hashlib.sha256((state / filename).read_bytes()).hexdigest())
+
+
+def system_tool(store, key, *args):
+    return subprocess.check_output([sys.executable, OS / "tools/srvpkg_system.py", "--store", store,
+                                    "--system-key", key, *args], text=True)
 
 
 def package_tool(*args):
@@ -93,6 +101,12 @@ def build_app(base, name, revision, *, hello_revision=None, hello_before=None, s
     assets = HERE / "packages" / name
     recipe = json.loads((assets / "recipe.json").read_bytes())
     recipe["revision"] = revision
+    system = read_catalog(base / "private").get("scope") == "system"
+    if system:
+        if name != "hello":
+            raise ValueError("the system mirror provides only the Hello example")
+        recipe.update(scope="system", id="example.system-hello", name="System Hello",
+                      applications=[{"id": "example.system-hello", "path": "apps/SystemHello.app"}])
     if standalone:
         if name != "postcard" or hello_revision is not None:
             raise ValueError("standalone Postcard cannot pin Hello")
@@ -127,7 +141,14 @@ def build_app(base, name, revision, *, hello_revision=None, hello_before=None, s
                 greeting.write_text("Greetings from Postcard!\n")
             else:
                 shutil.copyfile(assets / "greeting.txt", greeting)
-        shutil.copyfile(assets / "manifest.json", contents / "manifest.json")
+        if system:
+            info = json.loads((assets / "manifest.json").read_bytes())
+            info.update(id=recipe["id"], name=recipe["name"])
+            (contents / "manifest.json").write_text(json.dumps(info))
+            (payload / "share/system-hello").mkdir(parents=True)
+            (payload / "share/system-hello/version").write_text(f"System Hello revision {revision}\n")
+        else:
+            shutil.copyfile(assets / "manifest.json", contents / "manifest.json")
         source = work / "recipe.json"
         source.write_text(json.dumps(recipe))
         package_tool("pack", source, payload, "-o", out, "--sign-key", base / "private/publisher.pem")
@@ -143,22 +164,23 @@ def release(item):
     return (*map(int, item["version"].split(".")), item["revision"])
 
 
-def verified_manifest(state, staged):
-    package_tool("verify", staged, "--trusted-key", state / "publisher.pub")
+def verified_manifest(state, staged, scope="profile"):
+    key = "--system-key" if scope == "system" else "--trusted-key"
+    package_tool("verify", staged, key, state / "publisher.pub")
     manifest = json.loads(package_tool("inspect", staged))["manifest"]
-    if manifest["scope"] != "profile" or any(f.get("size", 0) > 16 << 20 for f in manifest["files"]):
-        raise ValueError("unsupported profile payload")
+    if manifest["scope"] != scope or any(f.get("size", 0) > 16 << 20 for f in manifest["files"]):
+        raise ValueError(f"unsupported {scope} payload")
     return manifest
 
 
-def import_package(state, pool, filename):
+def import_package(state, pool, filename, scope="profile"):
     # Verify the same private copy we hash, inspect, and publish.
     with tempfile.TemporaryDirectory(dir=state) as tmp:
         staged = Path(tmp) / "input.srvpkg"
         if not filename.is_file() or filename.stat().st_size > 36 << 20:
-            raise ValueError("expected a profile package of at most 36 MiB")
+            raise ValueError(f"expected a {scope} package of at most 36 MiB")
         shutil.copyfile(filename, staged)
-        manifest = verified_manifest(state, staged)
+        manifest = verified_manifest(state, staged, scope)
         data = staged.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         path = pool / (digest + ".srvpkg")
@@ -169,6 +191,8 @@ def import_package(state, pool, filename):
             os.link(staged, path)
     target = TargetFile.from_data("pool/" + path.name, data, ["sha256"])
     target.unrecognized_fields["custom"] = {k: manifest[k] for k in ("id", "name", "version", "revision")}
+    if scope == "system":
+        target.custom["scope"] = "system"
     return target
 
 
@@ -250,6 +274,8 @@ def read_catalog(state):
     if (not isinstance(catalog, dict) or type(catalog.get("version")) is not int or catalog["version"] < 0
             or not isinstance(catalog.get("packages"), dict)):
         raise ValueError("invalid publisher catalog")
+    if catalog.get("scope", "profile") not in ("profile", "system"):
+        raise ValueError("invalid publisher scope")
     mirror_check.root_history(catalog.get("root_version", 1))
     retired = catalog.get("withdrawn", {})
     if not isinstance(retired, dict) or retired.keys() & catalog["packages"].keys():
@@ -263,7 +289,7 @@ def read_catalog(state):
         try:
             target = TargetFile.from_dict(entry["info"].copy(), entry["path"])
             mirror_check.archive_name(target)
-            if target.custom["id"] != key:
+            if target.custom["id"] != key or target.custom.get("scope", "profile") != catalog.get("scope", "profile"):
                 raise ValueError("inconsistent publisher catalog")
             release(target.custom)
         except (AttributeError, TypeError, KeyError, ValueError) as exc:
@@ -271,7 +297,7 @@ def read_catalog(state):
     return catalog
 
 
-def check_packages(state, pool, targets, staged=None, strict=True, destination=None):
+def check_packages(state, pool, targets, staged=None, strict=True, destination=None, scope="profile"):
     manifests = {}
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "package.srvpkg"
@@ -287,8 +313,10 @@ def check_packages(state, pool, targets, staged=None, strict=True, destination=N
                 raise ValueError(f"immutable archive mismatch for {name}")
             if strict:
                 copy.write_bytes(data)
-                manifest = verified_manifest(state, copy)
+                manifest = verified_manifest(state, copy, scope)
                 expected = {k: manifest[k] for k in ("id", "name", "version", "revision")}
+                if scope == "system":
+                    expected["scope"] = "system"
                 if target.custom != expected or manifest["id"] in manifests:
                     raise ValueError(f"catalog identity mismatch for {name}")
                 manifests[manifest["id"]] = manifest
@@ -296,7 +324,7 @@ def check_packages(state, pool, targets, staged=None, strict=True, destination=N
                     # Copy the verified bytes. Never hard-link the live pool.
                     (destination / name).write_bytes(data)
     if strict:
-        mirror_check.graph(manifests)
+        mirror_check.graph(manifests, scope)
 
 
 def check(base, export_tree=None):
@@ -315,7 +343,7 @@ def check(base, export_tree=None):
             (export_tree / "metadata").mkdir()
             for name, data in documents.items():
                 (export_tree / "metadata" / (name + ".json")).write_bytes(data)
-        check_packages(state, public / "pool", targets,
+        check_packages(state, public / "pool", targets, scope=catalog.get("scope", "profile"),
                        destination=export_tree / "pool" if export_tree is not None else None)
         print(f'Checked generation {catalog["version"]} with {len(targets)} package(s).')
 
@@ -344,6 +372,9 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
         staged = Path(work)
         catalog = read_catalog(state)
         version = catalog["version"] + 1
+        scope = catalog.get("scope", "profile")
+        if scope == "system":
+            strict = True
         current = catalog.get("root_version", 1)
         keys = role_directory(state, current)
         if rotate:
@@ -361,7 +392,7 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
                 retired[key] = {"version": item["version"], "revision": item["revision"]}
             catalog["withdrawn"] = retired
         for path in archives:
-            item = import_package(state, staged, path)
+            item = import_package(state, staged, path, scope)
             key = item.custom["id"]
             if key in withdraw:
                 raise ValueError(f"cannot publish and withdraw {key} together")
@@ -379,7 +410,7 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
                    for entry in packages.values()}
         if len(targets) != len(packages):
             raise ValueError("inconsistent package identities in publisher state")
-        check_packages(state, pool, targets, staged, strict or dry_run)
+        check_packages(state, pool, targets, staged, strict or dry_run, scope=scope)
         if dry_run:
             for key in withdraw:
                 print(f"Would withdraw {key}.")
@@ -429,7 +460,8 @@ def main():
     parser.add_argument("--base", type=Path, default=HERE / "build")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("rotate-root", help="replace all four app metadata keys and publish a signed transition")
-    commands.add_parser("init", help="generate local development keys once")
+    commands.add_parser("init", help="generate local development keys once").add_argument(
+        "--system", action="store_true", help="create a separate system-only publisher")
     for name in ("hello", "postcard"):
         command = commands.add_parser(name, help=f"pack {name} from the cross-build")
         command.add_argument("--revision", type=int, default=1)
@@ -457,7 +489,7 @@ def main():
     args = parser.parse_args()
     base = args.base.resolve()
     if args.command == "init":
-        initialize(base)
+        initialize(base, args.system)
     elif args.command == "rotate-root":
         publish(base, [], rotate=True)
     elif args.command == "ca-init":

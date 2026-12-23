@@ -94,13 +94,22 @@ def release_tuple(item, prefix=""):
     return (*map(int, item[prefix + "version"].split(".")), item[prefix + "revision"])
 
 
-def graph(manifests):
+def graph(manifests, scope="profile"):
     """Check the native planner's limits for every fresh install, counting shared nodes once."""
-    owners, sizes = {}, {}
+    owners, sizes, paths = {}, {}, {}
     for package, item in manifests.items():
-        app = item["applications"][0]["id"]
-        require(app not in owners, f"application {app} claimed by {owners.get(app)} and {package}")
-        owners[app] = package
+        for application in item["applications"]:
+            app = application["id"]
+            require(app not in owners, f"application {app} claimed by {owners.get(app)} and {package}")
+            owners[app] = package
+        if scope == "system":
+            for entry in item["files"]:
+                path = entry["path"]
+                directory = entry["type"] == "directory"
+                previous = paths.get(path.lower())
+                shared = directory and previous == (path, True) and not path.startswith("apps/")
+                require(previous is None or shared, f"system ownership conflict at {path}")
+                paths[path.lower()] = (path, directory)
         # The native planner budgets tar headers, block padding and two end blocks.
         sizes[package] = 1024 + sum(512 + ((f.get("size", 0) + 511) // 512) * 512 for f in item["files"])
         for pin in item["requires"]:
@@ -125,4 +134,8 @@ def graph(manifests):
     for package in manifests:
         seen = set()
         visit(package, [], seen)
-        require(sum(sizes[key] for key in seen) <= 64 << 20, f"{package} exceeds 64 MiB of expanded archives")
+        if scope == "system":
+            total = sum(manifests[key]["payload"]["unpacked_size"] for key in seen)
+            require(total <= 256 << 20, f"{package} exceeds 256 MiB of expanded archives")
+        else:
+            require(sum(sizes[key] for key in seen) <= 64 << 20, f"{package} exceeds 64 MiB of expanded archives")

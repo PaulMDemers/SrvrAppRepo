@@ -1,6 +1,6 @@
 # SrvrAppRepo
 
-Publish signed SrvrOS profile applications to a static directory. The reference
+Publish signed SrvrOS profile apps or [system packages](#system-packages) to a static directory. The reference
 apps are the SDK's Hello and Postcard, which reads Hello's greeting.
 A publisher signs each `.srvpkg` and a separate set of repository keys
 signs the catalog with [python-tuf](https://github.com/theupdateframework/python-tuf).
@@ -824,6 +824,56 @@ The VM run stops at the first failure. The last `Running` line gives the
 individual make target to retry, for example `make vm-dependency-updates`.
 Keep other builds and VM harnesses out of the shared checkout during the run.
 
+## System packages
+
+Use a separate base directory for a system mirror. Its TUF roles and system
+publisher key are independent of the profile mirror. The example installs
+System Hello for all users in a new SrvrOS system image.
+
+```sh
+make -j4 build
+.venv/bin/python repo.py --base build/system init --system
+.venv/bin/python repo.py --base build/system tls-init
+.venv/bin/python repo.py --base build/system hello --revision 1
+.venv/bin/python repo.py --base build/system publish build/system/hello-1.0.0-1.srvpkg
+.venv/bin/python repo.py --base build/system check
+.venv/bin/python repo.py --base build/system serve --https --port 9443
+```
+
+Transfer the public TUF root, system publisher PEM and private CA certificate
+through a trusted channel. Compare their SHA-256 fingerprints with the
+initialization output. In a second terminal on the same development host,
+use the local copies as follows.
+
+```sh
+.venv/bin/python system_install.py https://127.0.0.1:9443 \
+  --root build/system/private/root.json --system-key build/system/private/publisher.pub \
+  --ca build/system/private/tls/ca.pem --store build/addons example.system-hello
+make -C ../SrvrOS -j4 system-package-image \
+  SYSTEM_PACKAGE_STORE="$PWD/build/addons" SYSTEM_PACKAGE_KEYS="$PWD/build/system/private/publisher.pub"
+```
+
+Omit `--ca` to use the build host's standard HTTPS trust. Plain HTTP is
+limited to loopback development servers. The client pins the origin,
+bootstrap root and publisher for that store, refreshes with python-tuf,
+then downloads the requested IDs and their dependencies from that mirror.
+The mirror limits archives to 36 MiB and individual files to 16 MiB.
+One installation accepts up to 16 downloads and 256 MiB expanded. The
+SrvrOS image tool verifies system scope, signatures, ownership and the
+final dependency graph before switching generations.
+
+Boot a disposable copy of `../SrvrOS/build/srvros-addons.exfat` with the
+matched ISO. Check `/usr/share/system-hello/version`, then run
+`srvapp run example.system-hello -- --check`. The store supports offline
+`list`, `remove ID` and `rollback` using `../SrvrOS/tools/srvpkg_system.py`
+with the same `--store` and `--system-key` options. Rebuild after changing
+the selection. Live system updates and boot-slot deployment remain separate.
+
+Run `make vm-system-packages` for an HTTPS installation, upgrade,
+rollback and launch from a disposable image. The guest launches the app
+without a profile and from two separate profiles. Neither profile can
+remove the system package.
+
 ## Scope
 
 This is a local development mirror. The native client supports one pinned
@@ -835,7 +885,6 @@ system trust or an explicit PEM CA file up to 8 KiB. The client saves
 that choice with the catalog and refuses subsequent HTTP downgrades. For older local HTTP fixtures, use
 `repo.py serve` on port 8080 and a separate test profile. The native client
 resolves exact pins and bounded ranges within a limit of 16 downloads and 64 MiB of
-expanded archives. Delegations and
-system installation remain open.
+expanded archives. Delegations remain open.
 The development publisher keeps all roles on one host. Separate key custody,
 trusted time and an operational key recovery procedure are prerequisites for public operation.
