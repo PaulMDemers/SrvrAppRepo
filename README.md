@@ -211,6 +211,33 @@ all downloads for that plan. Existing holds still apply. Commands without
 a source prefix continue to use `default`. Priorities do not change
 automatic update enrollment.
 
+### Cache a profile installation for offline use
+
+With a verified catalog and trusted app publishers, cache the requested
+release and its missing dependencies while connected. For a named source
+use the same `--source NAME` prefix on each command.
+
+```sh
+srvpkg cache example.postcard
+srvpkg cache --list
+srvpkg plan --offline example.postcard
+srvpkg install --offline example.postcard
+srvpkg cache --clean
+```
+
+The cache is separate for every profile and source. It holds up to 96 MiB
+of content-addressed archives per source. `cache` runs the installation
+planner without activating packages. Compatible dependencies already
+installed in the profile are reused. An interrupted or rejected plan can
+leave individually verified archives available for another attempt.
+
+Offline commands never fetch a missing file. They require a current signed
+catalog, a working clock, matching target length, hash and identity, and a
+valid publisher signature for every cached package. A changed catalog can
+require a new download. Refresh and cache again before disconnecting.
+`cache --list` shows stored hashes and sizes. `cache --clean` drops these
+downloads, preserving catalog pins and installed and rollback generations.
+
 ### Rotate catalog signing keys
 
 Start with a published catalog that passes strict package and dependency
