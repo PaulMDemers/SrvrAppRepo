@@ -123,12 +123,12 @@ cp /fat/repo/portable.json $XDG_CONFIG_HOME/srvros/portable.json || exit 1
 srvpkg update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1
 srvpkg auto-refresh enable || exit 1
 """
-        if catalog in ("updates", "dependencies", "rollback", "crash", "coordinated"):
+        if catalog in ("updates", "dependencies", "rollback", "crash", "coordinated", "resume"):
             setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
 srvpkg install --repo example.hello || exit 1
 srvpkg auto-update enable example.hello || exit 1
 """
-        if catalog == "crash":
+        if catalog in ("crash", "resume"):
             setup += "srvpkg auto-rollback enable --on-crash || exit 1\nsrvpkg auto-clean enable || exit 1\n"
         if catalog == "coordinated":
             setup += "srvpkg auto-rollback enable --coordinated --on-crash || exit 1\nsrvpkg auto-clean enable || exit 1\n"
@@ -162,7 +162,7 @@ srvpkg auto-clean enable || exit 1
 srvpkg search hello || exit 1
 srvpkg list || exit 1
 """
-        if catalog == "crash":
+        if catalog in ("crash", "resume"):
             verify += """if srvapp run example.hello -- --ordinary; then exit 1; fi
 srvpkg auto-update status example.hello || exit 1
 if srvapp run example.hello; then exit 1; fi
@@ -174,7 +174,7 @@ generation=$(head -n 1 $app/active)
 rm $app/$generation/Contents/bin/hello || exit 1
 if srvapp run example.hello -- --check; then exit 1; fi
 """
-        if catalog in ("rollback", "crash"):
+        if catalog in ("rollback", "crash", "resume"):
             verify += """srvpkg list || exit 1
 srvpkg auto-update status example.hello || exit 1
 srvapp run example.hello -- --check || exit 1
@@ -229,14 +229,28 @@ srvpkg list || exit 1
                 verify += "srvpkg remove example.hello || exit 1\n"
         if catalog == "clean":
             verify += "srvpkg auto-clean plan || exit 1\n"
-        verify += "srvpkg auto-refresh disable || exit 1\necho catalog-ok\n"
+        extra = {}
+        if catalog == "resume":
+            verify += """srvpkg auto-update check || exit 1
+srvpkg auto-update status example.hello || exit 1
+"""
+            extra["resume.sh"] = (PROFILE + """srvpkg auto-update check || exit 1
+srvpkg list || exit 1
+srvpkg auto-update status example.hello || exit 1
+srvapp run example.hello -- --check || exit 1
+srvpkg auto-refresh disable || exit 1
+echo resume-ok
+""").encode()
+        else:
+            verify += "srvpkg auto-refresh disable || exit 1\n"
+        verify += "echo catalog-ok\n"
         image.add_directory_files("repo", {
             "publisher.hex": (base / "private/publisher.hex").read_bytes(),
             "profile.id": b"srvros-profile-v1\n12345678-1234-4234-8234-123456789abc\n",
             "portable.json": b'{"text_size":16,"clock_flags":3,"wallpaper":0,"theme_accent":0,"glass_level":1,"theme_style":0}',
             "ca.pem": (base / "private/tls/ca.pem").read_bytes(),
             "root.json": (base / "private/root.json").read_bytes(),
-            "first.sh": setup.encode(), "second.sh": verify.encode(),
+            "first.sh": setup.encode(), "second.sh": verify.encode(), **extra,
         })
     elif background:
         image.add_directory_files("repo", {
@@ -283,7 +297,7 @@ def catalog_refresh(base, send, catalog):
         raise RuntimeError("expected standalone Postcard without Hello")
     if catalog == "clean" and b"Would remove 1 generation(s)" not in initial:
         raise RuntimeError("preview missed interrupted install")
-    if catalog in ("crash", "coordinated"):
+    if catalog in ("crash", "coordinated", "resume"):
         executable = repo.OS / "build/srvrapprepo/crash.elf"
         packages = [repo.build_app(base, "hello", 2, executable=executable)]
     else:
@@ -322,13 +336,15 @@ def catalog_refresh(base, send, catalog):
             return
         print("PASS: desktop installed missing Hello with Postcard and rollback restored standalone mode")
         return
+    suspended_hello = b"Automatic updates for example.hello suspended until a release newer than 1.0.0-2."
+    suspended_postcard = b"Automatic updates for example.postcard suspended until a release newer than 1.0.0-2."
     if catalog in DEPENDENCY_RECOVERY:
         automatic = catalog != "new-dependency"
         cleanup = b"Would remove 2 generation(s)" if catalog == "rollback-remove" else b"Would remove 0 generation(s)"
         outcome = b"No unused dependencies." if automatic else b"Removed unused dependency example.hello."
         output = send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2", b"example.postcard\t1.0.0-2",
                       b"Test release started", b"restored previous release of example.postcard after crash",
-                      b"after-recovery", b"example.postcard\t1.0.0-1", b"Automatic updates for example.postcard disabled.",
+                      b"after-recovery", b"example.postcard\t1.0.0-1", suspended_postcard,
                       outcome, b"Postcard from bundle: Greetings from Postcard!", cleanup, b"catalog-ok")
         remaining = output.split(b"after-recovery", 1)[1]
         if (b"example.hello\t" in remaining) == automatic:
@@ -339,7 +355,7 @@ def catalog_refresh(base, send, catalog):
         send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2", b"example.postcard\t1.0.0-2",
              b"Test release started", b"restored previous release of example.hello after crash",
              b"example.hello\t1.0.0-1", b"example.postcard\t1.0.0-1",
-             b"Automatic updates for example.hello disabled.", b"Automatic updates for example.postcard disabled.",
+             suspended_hello, suspended_postcard,
              b"Postcard from example.hello: Hello from SrvrOS!", b"Would remove 0 generation(s)", b"catalog-ok")
         print("PASS: Hello crash restored both pinned packages and retired both failed generations")
         return
@@ -351,18 +367,27 @@ def catalog_refresh(base, send, catalog):
              b"Automatic updates for example.postcard disabled.", b"catalog-ok")
         print("PASS: desktop upgraded Hello and Postcard together and group rollback restored both")
         return
-    if catalog == "crash":
-        send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
-             b"Test release returning 134", b"Automatic updates for example.hello enabled.",
-             b"Test release started", b"restored previous release of example.hello after crash",
-             b"example.hello\t1.0.0-1", b"Automatic updates for example.hello disabled.",
-             b"Bundle resource: Hello from SrvrOS!", b"Would remove 0 generation(s)", b"catalog-ok")
+    if catalog in ("crash", "resume"):
+        output = send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
+                      b"Test release returning 134", b"Automatic updates for example.hello enabled.",
+                      b"Test release started", b"restored previous release of example.hello after crash",
+                      b"example.hello\t1.0.0-1", suspended_hello,
+                      b"Bundle resource: Hello from SrvrOS!", b"Would remove 0 generation(s)", b"catalog-ok")
+        if catalog == "resume":
+            if output.count(suspended_hello) != 2:
+                raise RuntimeError("the rejected release did not stay suspended")
+            repo.publish(base, [repo.hello(base, 3)])
+            send("run /fat/bin/sh /fat/repo/resume.sh", b"Updated example.hello 1.0.0-3.",
+                 b"example.hello\t1.0.0-3", b"Automatic updates for example.hello enabled.",
+                 b"Bundle resource: Hello from SrvrOS!", b"resume-ok")
+            print("PASS: Hello skipped the rejected release after cleanup and resumed at revision 3")
+            return
         print("PASS: ordinary exit retained the upgrade, SIGABRT restored Hello and suspended updates")
         return
     if catalog == "rollback":
         send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
              b"restored previous release of example.hello", b"example.hello\t1.0.0-1",
-             b"Automatic updates for example.hello disabled.", b"Bundle resource: Hello from SrvrOS!",
+             suspended_hello, b"Bundle resource: Hello from SrvrOS!",
              b"Would remove 0 generation(s)", b"catalog-ok")
         print("PASS: failed launch restored Hello, suspended updates and allowed cleanup")
         return
@@ -370,7 +395,7 @@ def catalog_refresh(base, send, catalog):
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
              b"Bundle resource: Hello from SrvrOS!", b"Activated example.hello 1.0.0-1",
              b"Automatic updates for example.hello disabled.", b"catalog-ok")
-        print("PASS: desktop automatically upgraded Hello and rollback suspended updates")
+        print("PASS: desktop automatically upgraded Hello and manual rollback disabled updates")
         return
     send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"1.0.0-2",
          b"No installed profile packages.", b"catalog-ok")
@@ -488,6 +513,8 @@ if __name__ == "__main__":
                          help="remove newly unused Hello automatically when Postcard rolls back")
     desktop.add_argument("--rollback-auto-clean", dest="catalog", action="store_const", const="rollback-clean",
                          help="reclaim failed Postcard and unused Hello immediately after crash recovery")
+    desktop.add_argument("--auto-resume", dest="catalog", action="store_const", const="resume",
+                         help="skip a rejected release after cleanup and resume at a newer revision")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")

@@ -263,8 +263,8 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result)
         return result.stderr
 
-    def upgraded_hello(self):
-        _, requests = self.installed_mirror()
+    def upgraded_hello(self, before_get=None):
+        _, requests = self.installed_mirror(before_get)
         self.cli("auto-refresh", "enable")
         self.cli("auto-update", "enable", "example.hello")
         repo.publish(self.base, [repo.hello(self.base, 2)])
@@ -316,7 +316,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(result.returncode, 134)
         self.assertIn("restored previous release of example.hello after crash", result.stderr)
         self.assertIn("1.0.0-1", self.cli("list"))
-        self.assertIn("disabled", self.cli("auto-update", "status", "example.hello"))
+        self.assertIn("suspended until a release newer than 1.0.0-2", self.cli("auto-update", "status", "example.hello"))
         self.assertEqual(requests, [])
         self.cli("auto-update", "check")
         self.assertFalse(any(path.startswith("/pool/") for path in requests))
@@ -384,7 +384,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("restored previous release of example.hello", self.broken_launch())
         self.assertEqual(requests, [])
         self.assertEqual((app / "active").read_text(), previous.name + "\n\n")
-        self.assertIn("disabled", self.cli("auto-update", "status", "example.hello"))
+        self.assertIn("suspended until a release newer than 1.0.0-2", self.cli("auto-update", "status", "example.hello"))
         self.cli("auto-update", "check")
         self.assertFalse(any(path.startswith("/pool/") for path in requests))
         self.assertIn("1.0.0-1", self.cli("list"))
@@ -392,6 +392,184 @@ class RepositoryTest(unittest.TestCase):
         self.cli("clean")
         self.assertFalse(current.exists())
         self.assertTrue(previous.exists())
+
+    def test_auto_resume_waits_for_newer_release_after_cleanup(self):
+        app, rejected, _, requests = self.upgraded_hello()
+        self.cli("auto-clean", "enable")
+        self.reject_hello_update(app)
+        self.assertFalse(rejected.exists())
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+        self.assertIn("suspended until a release newer than 1.0.0-2", self.cli("auto-update", "status", app.name))
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        self.cli("auto-refresh", "check")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.assertIn("Updated example.hello 1.0.0-3", self.cli("auto-update", "check"))
+        self.assertIn("enabled", self.cli("auto-update", "status", app.name))
+        self.assertEqual(sum(path.startswith("/pool/") for path in requests), 1)
+        # A second rejected release raises the threshold again.
+        self.reject_hello_update(app)
+        self.assertIn("newer than 1.0.0-3", self.cli("auto-update", "status", app.name))
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+
+    def test_auto_resume_does_not_override_manual_rollback(self):
+        app, _, _, requests = self.upgraded_hello()
+        self.cli("rollback", app.name)
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertIn("disabled", self.cli("auto-update", "status", app.name))
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+
+    def test_auto_resume_accepts_new_version_with_lower_revision(self):
+        app, _, _, _ = self.upgraded_hello()
+        self.reject_hello_update(app)
+        repo.publish(self.base, [self.fixture("hello", [], revision=1, version="1.1.0")])
+        self.cli("auto-update", "check")
+        self.assertIn("example.hello\t1.1.0-1", self.cli("list"))
+
+    def test_auto_resume_renews_legacy_enrollment(self):
+        self.allow_missing()
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/update-example.hello"
+        config.write_bytes(config.read_bytes().replace(b"release 1.0.0-1\n", b""))
+        self.assertIn("missing dependencies enabled", self.cli("auto-update", "status", "example.hello"))
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.cli("auto-update", "check")
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        self.reject_hello_update(app)
+        self.assertIn("newer than 1.0.0-2", self.cli("auto-update", "status", app.name))
+        # Explicit re-enrollment supersedes the wait and replaces permission.
+        self.cli("auto-update", "enable", app.name)
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-2", self.cli("list"))
+        self.assertIn("missing dependencies disabled", self.cli("auto-update", "status", app.name))
+
+    def test_auto_resume_disallows_manual_replacement(self):
+        app, _, _, requests = self.upgraded_hello()
+        self.reject_hello_update(app)
+        self.cli("install", repo.hello(self.base, 3))
+        repo.publish(self.base, [repo.hello(self.base, 4)])
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+        self.assertIn("1.0.0-3", self.cli("list"))
+        self.assertIn("disabled", self.cli("auto-update", "status", app.name))
+
+    def test_auto_resume_requires_original_source(self):
+        app, _, _, requests = self.upgraded_hello()
+        self.reject_hello_update(app)
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        tls = self.base / "private/tls"
+        url, replacement = self.tls_mirror(tls)
+        self.cli("update", url, self.root, tls / "ca.pem")
+        self.cli("auto-refresh", "enable")
+        self.assertIn("disabled", self.cli("auto-update", "status", app.name))
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.assertFalse(any(path.startswith("/pool/") for path in requests + replacement))
+
+    def test_auto_resume_rejects_mismatched_release_record(self):
+        app, _, _, requests = self.upgraded_hello()
+        self.reject_hello_update(app)
+        record = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository/resume-example.hello"
+        original = record.read_bytes()
+        # A plausible but altered version must disagree with the enrollment.
+        record.write_bytes(original.replace(b"1.0.0", b"1.0.1", 1))
+        self.assertNotEqual(original, record.read_bytes())
+        repo.publish(self.base, [self.fixture("hello", [], revision=1, version="1.1.0")])
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertIn("disabled", self.cli("auto-update", "status", app.name))
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+
+    def test_auto_resume_respects_disable_and_damaged_state(self):
+        app, _, _, requests = self.upgraded_hello()
+        self.reject_hello_update(app)
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository"
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        requests.clear()
+        for name in ("resume-example.hello", "update-example.hello"):
+            with self.subTest(name=name):
+                path = config / name
+                saved = path.read_bytes()
+                path.write_bytes(saved[:-1])
+                self.cli("auto-update", "check")
+                self.assertIn("disabled", self.cli("auto-update", "status", app.name))
+                path.write_bytes(saved)
+        self.cli("auto-update", "disable", app.name)
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-1", self.cli("list"))
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+
+    def test_auto_resume_keeps_suspension_after_bad_download(self):
+        app, _, _, _ = self.upgraded_hello()
+        self.reject_hello_update(app)
+        release = repo.hello(self.base, 3)
+        repo.publish(self.base, [release])
+        pool = self.public / "pool" / (hashlib.sha256(release.read_bytes()).hexdigest() + ".srvpkg")
+        pool.write_bytes(b"x" * release.stat().st_size)
+        self.cli("auto-update", "check", error="hash mismatch")
+        self.assertIn("newer than 1.0.0-2", self.cli("auto-update", "status", app.name))
+        self.assertIn("1.0.0-1", self.cli("list"))
+        shutil.copyfile(release, pool)
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-3", self.cli("list"))
+
+    def test_auto_resume_preserves_missing_dependency_permission(self):
+        app, reader, _ = self.update_with_dependency()
+        self.cli("auto-clean", "enable")
+        self.cli("auto-remove", "enable")
+        self.reject_hello_update(app)
+        self.assertFalse(reader.exists())
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=3)])
+        self.cli("auto-update", "check")
+        installed = self.cli("list")
+        self.assertIn("example.hello\t1.0.0-3", installed)
+        self.assertIn("example.reader\t1.0.0-1", installed)
+        self.assertIn("missing dependencies enabled", self.cli("auto-update", "status", app.name))
+
+    def test_auto_resume_recovers_coordinated_crash(self):
+        requests = self.installed_crash_fixture(coordinated=True)
+        self.cli("auto-rollback", "enable", "--coordinated", "--on-crash")
+        self.cli("auto-clean", "enable")
+        self.assertIn("restored", self.run_fixture().stderr)
+        self.cli("auto-update", "check")
+        self.assertFalse(any(path.startswith("/pool/") for path in requests))
+        self.publish_pair(3)
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-3"), 2)
+        for name in ("example.hello", "example.postcard"):
+            self.assertIn("enabled", self.cli("auto-update", "status", name))
+
+    def test_auto_resume_rechecks_consent_during_download(self):
+        waiting, release = threading.Event(), threading.Event()
+
+        def pause(path):
+            if path.startswith("/pool/") and not waiting.is_set():
+                waiting.set()
+                release.wait(timeout=15)
+
+        waiting.set()
+        app, _, _, _ = self.upgraded_hello(pause)
+        self.reject_hello_update(app)
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        waiting.clear()
+        with subprocess.Popen([repo.OS / "build/tools/srvpkg-host", "auto-update", "check"],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertTrue(waiting.wait(timeout=10))
+                self.cli("auto-update", "disable", app.name)
+            finally:
+                release.set()
+            _, stderr = proc.communicate(timeout=10)
+            self.assertNotEqual(proc.returncode, 0, stderr)
+            self.assertIn("disabled during download", stderr)
+        self.assertIn("1.0.0-1", self.cli("list"))
 
     def test_launch_rollback_ignores_manual_replacement(self):
         self.cli("auto-rollback", "enable")
@@ -468,7 +646,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(requests, [])
         for path, (_, previous) in zip(markers, releases):
             self.assertEqual(path.read_text(), previous + "\n\n")
-            self.assertIn("disabled", self.cli("auto-update", "status", path.parent.name))
+            self.assertIn("suspended until a release newer than 1.0.0-2", self.cli("auto-update", "status", path.parent.name))
             self.cli("rollback", path.parent.name, error="No rollback")
         self.cli("auto-update", "check")
         self.assertFalse(any(path.startswith("/pool/") for path in requests))
@@ -533,7 +711,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("restored", self.broken_launch())
         self.assertEqual((app / "active").read_text(), previous + "\n\n")
         self.assertEqual((reader / "active").read_bytes(), added)
-        self.assertIn("disabled", self.cli("auto-update", "status", "example.hello"))
+        self.assertIn("suspended until a release newer than 1.0.0-2", self.cli("auto-update", "status", "example.hello"))
         self.cli("rollback", "example.hello", error="No rollback")
         self.assertIn("Would remove unused dependency example.reader", self.cli("auto-remove", "plan"))
         self.cli("auto-remove", "check", error="disabled")
@@ -1490,7 +1668,7 @@ class RepositoryTest(unittest.TestCase):
             self.cli("update", bad, self.root, tls / "ca.pem", error="without a path")
         self.assertEqual(requests, [])
 
-    def fixture(self, name, dependencies, revision=1, application=None):
+    def fixture(self, name, dependencies, revision=1, application=None, version="1.0.0"):
         """Sign a minimal package with an arbitrary exact dependency list."""
         folder = self.base / f"{name}-{revision}"
         bundle = folder / "payload/apps/Test.app/Contents"
@@ -1499,9 +1677,10 @@ class RepositoryTest(unittest.TestCase):
         (bundle / "bin/hello").chmod(0o755)
         app = json.loads((repo.OS / "examples/hello-bundle/manifest.json").read_text())
         app["id"] = application or "example." + name
+        app["version"] = version
         (bundle / "manifest.json").write_text(json.dumps(app))
         recipe = json.loads((repo.HERE / "packages/hello/recipe.json").read_text())
-        recipe.update(id="example." + name, revision=revision,
+        recipe.update(id="example." + name, revision=revision, version=version,
                       applications=[{"id": app["id"], "path": "apps/Test.app"}],
                       requires=[{"id": "example." + dep, "version": "1.0.0", "revision": rev}
                                 for dep, rev in dependencies])
