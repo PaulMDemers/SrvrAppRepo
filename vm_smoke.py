@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import select
+import signal
 import shutil
 import subprocess
 import sys
@@ -48,7 +49,7 @@ def mirror(base):
             server.shutdown()
 
 
-def system_iso(base, policy, live=False, source=None):
+def system_iso(base, policy, live=False, source=None, power=False, omit_key=False):
     """Append a throwaway root only to a private copy of the boot archive."""
     build = repo.OS / "build"
     archive = base / "initramfs.tar"
@@ -67,7 +68,9 @@ def system_iso(base, policy, live=False, source=None):
             if live and member.name in ("./etc/srvpkg-system.pub", "./etc/srvpkg-system.conf"):
                 continue
             dst.addfile(member, data)
-        if live:
+        if power:
+            dst.add(build / "srvrapprepo/cut.elf", arcname="./cut")
+        if live and not omit_key:
             key = base / "private/publisher.hex"
             key.chmod(0o644)
             dst.add(key, arcname="./etc/srvpkg-system.pub")
@@ -617,7 +620,7 @@ def exercise(base, origin, system, automatic, background, catalog, addons=False)
     boot(base, disk, iso, system, automatic, background, catalog, addons)
 
 
-def live_system(base):
+def live_system(base, power=False):
     image = ExfatFixture((repo.OS / "build/srvros.exfat").read_bytes())
     image.add_directory_files("repo", {
         "first.srvpkg": repo.hello(base, 1).read_bytes(),
@@ -625,7 +628,18 @@ def live_system(base):
     })
     disk = base / "live.exfat"
     disk.write_bytes(image.data)
-    iso = system_iso(base, None, live=True)
+    iso = system_iso(base, None, live=True, power=power)
+    if power:
+        iso = iso.rename(base / "pinned.iso")
+        boot(base, disk, iso, live="cut-staged")
+        # A failed recovery must leave the journal for the next trusted boot.
+        unpinned = system_iso(base, None, live=True, omit_key=True)
+        boot(base, disk, unpinned, live="blocked")
+        boot(base, disk, iso, live="cut-before")
+        boot(base, disk, iso, live="cut-after")
+        boot(base, disk, iso, live="confirm")
+        print("PASS: forced QEMU power cuts during staging and on both sides of live catalog commit")
+        return
     for phase in ("install", "restore"):
         boot(base, disk, iso, live=phase)
     print("PASS: live system installation, upgrade, reboot, rollback, launch and removal")
@@ -641,10 +655,34 @@ def live_repository(base, origin):
     print("PASS: live HTTPS system catalog, plan, install, signing root rotation, upgrade and rollback")
 
 
-def live_commands(base, send, phase):
+def live_commands(base, send, phase, startup):
     tool = "run /usr/bin/srvpkg system "
     ok = b"exited status=0"
-    if phase == "remote":
+    if phase == "blocked":
+        if b"init: services stopped" not in startup or b"init: startup complete" in startup:
+            raise RuntimeError("untrusted boot did not hold startup services")
+        send(tool + "recover", b"no valid system publisher key", b"exited status=1")
+        return
+    if phase in ("cut-staged", "cut-before", "cut-after", "confirm"):
+        if phase == "cut-staged":
+            send(tool + "install /fat/repo/first.srvpkg", b"generation 1.", ok)
+        else:
+            recovered = startup.find(b"init: system package recovery complete")
+            if recovered < 0 or startup.find(b"init: startup complete") < recovered or b"init: readiness=ready" not in startup:
+                raise RuntimeError("package recovery did not precede service startup")
+            committed = phase == "confirm"
+            send(tool + "recover", b"No pending system change.", ok)
+            send(tool + "check", b"Checked example.system-hello 1.0.0-2" if committed
+                 else b"Checked example.system-hello 1.0.0-1", ok)
+            send("run /usr/bin/cat /usr/share/system-hello/version",
+                 b"System Hello revision 2" if committed else b"System Hello revision 1", ok)
+            send("run /usr/bin/srvapp run example.system-hello -- --check", b"Bundle resource: Hello from SrvrOS!", ok)
+            if committed:
+                send(tool + "install /fat/repo/first.srvpkg", b"downgrade", b"exited status=1")
+                send(tool + "rollback", b"generation 3.", ok)
+                return
+        send(f"run /cut {phase[4:]} system install /fat/repo/second.srvpkg", cut=True)
+    elif phase == "remote":
         send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
         send(tool + "update", b"System repository generation 1, root 1", ok)
         send(tool + "search Hello", b"example.system-hello\t1.0.0-1", ok)
@@ -697,7 +735,7 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
         original = timestamp.read_bytes()
         timestamp.unlink()
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as vm:
-        def send(command, *markers, timeout=240, desktop=None, drive=None):
+        def send(command, *markers, timeout=240, desktop=None, drive=None, cut=False):
             if command:
                 vm.stdin.write(command.encode() + b"\n")
             output = bytearray()
@@ -714,20 +752,27 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
                     output.extend(data)
                     sys.stdout.buffer.write(data)
                     sys.stdout.flush()
+                    if cut and b"package power cut ready" in output:
+                        vm.kill()
+                        if vm.wait(timeout=10) != -signal.SIGKILL:
+                            raise RuntimeError("QEMU was not killed at the requested stop point")
+                        return
                     if desktop and b"catalog verified." in output and b"deskd: commit" in output:
                         for key in ("f10", "end", "ret"):
                             desktop.call("human-monitor-command", {"command-line": "sendkey " + key})
                             time.sleep(.3)
                         desktop = None
+            if cut:
+                raise RuntimeError("installer returned before power cut")
             for marker in markers:
                 if marker not in output:
                     raise RuntimeError(f"missing guest output {marker!r}")
             return output
 
         try:
-            send("")
+            startup = send("")
             if live:
-                return live_commands(base, send, live)
+                return live_commands(base, send, live, startup)
             if addons:
                 send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 1", b"exited status=0")
                 send("run /usr/bin/srvapp run example.system-hello -- --check",
@@ -777,6 +822,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     system_tests = parser.add_mutually_exclusive_group()
     system_tests.add_argument("--live-repository", action="store_true", help="install live system packages over HTTPS")
+    system_tests.add_argument("--power-recovery", action="store_true", help="kill QEMU across live catalog publication")
     system_tests.add_argument("--live-system", action="store_true", help="install system packages on a running guest")
     system_tests.add_argument("--system-packages", action="store_true", help="boot a signed system application")
     parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
@@ -811,7 +857,7 @@ if __name__ == "__main__":
     desktop.add_argument("--auto-resume", dest="catalog", action="store_const", const="resume",
                          help="skip a rejected release after cleanup and resume at a newer revision")
     args = parser.parse_args()
-    addons = args.system_packages or args.live_system or args.live_repository
+    addons = args.system_packages or args.live_system or args.live_repository or args.power_recovery
     if addons and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
         parser.error("system package tests require a separate image")
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
@@ -825,8 +871,8 @@ if __name__ == "__main__":
             with mirror(base) as origin:
                 live_repository(base, origin)
             sys.exit(0)
-        if args.live_system:
-            live_system(base)
+        if args.live_system or args.power_recovery:
+            live_system(base, args.power_recovery)
             sys.exit(0)
         if args.system_packages:
             repo.publish(base, [repo.hello(base, 1)])

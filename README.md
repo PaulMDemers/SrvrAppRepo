@@ -957,6 +957,21 @@ SrvrOS, reboot the disposable disk, verify its files, roll back, launch
 the restored app and remove it. The fixture provisions a private copy
 of the boot image and leaves the regular guest image unchanged.
 
+Run `make vm-power-recovery` to kill QEMU with a staged file awaiting
+rename, then immediately before and after publication of the active
+catalog. The test boots the same disposable disk without the publisher
+key to check that startup services stay stopped. Trusted boots must
+recover before service startup. The test checks each recovered revision,
+launches the app and verifies downgrade protection and rollback. Only
+the private test ISO has the installer with stop points.
+
+`make test-power-media` runs the SrvrOS exFAT host driver against real
+catalog and journal records on a disposable image. It injects write and
+flush failures, abrupt cuts and half-writes during journal publication,
+catalog replacement and journal removal. Clean volumes must contain a
+complete old or new state. Dirty volumes must refuse import or remain
+read-only. These tests cannot qualify a physical storage controller.
+
 For a manual trial use the system mirror above. Transfer the **public**
 hex key `build/system/private/publisher.hex` to the trusted image builder
 as `initramfs/etc/srvpkg-system.pub`. Check it against the provisioned
@@ -976,7 +991,9 @@ srvpkg system rollback
 
 Local installs authenticate the publisher directly. Pass all dependencies
 as additional archives. Stop app launches while applying changes. If
-interrupted, run `srvpkg system recover` before resuming use. See the
+interrupted, run `srvpkg system recover` and `srvpkg system check` before
+resuming use. On reboot, normal system init handles a pending journal
+before starting services. See the
 [SrvrOS live installation guide](https://github.com/PaulMDemers/SrvrOS/blob/main/docs/software-packages.md#live-system-installation)
 for ownership, storage limits and recovery.
 
