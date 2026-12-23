@@ -206,6 +206,36 @@ origin for existing clients and distribute the pinned root and publisher
 public key separately to new clients. Export preserves signatures and
 expiry dates. Publish fresh metadata before expiry and export again.
 
+### Stage and promote a release
+
+Use `release.py` on the publisher for a local static release pipeline.
+After publishing, stage the current generation and check the generation
+number in its JSON report. For example, to promote generation 3 with at
+least six hours of metadata validity remaining, run
+
+```sh
+.venv/bin/python release.py --min-hours 6 stage
+.venv/bin/python release.py check 3
+.venv/bin/python release.py promote 3 development
+.venv/bin/python release.py promote 3 testing
+.venv/bin/python release.py --min-hours 6 promote 3 stable
+```
+
+The default store is `build/releases`. Use `--base` and `--store` before the
+action to select another publisher and store. A store belongs to one
+publisher key, bootstrap root and scope. Use a separate store for each
+mirror. Serve only the selected channel directory over HTTPS. Keep its
+origin stable and configure the server to follow the channel symlink
+when resolving requests. Keep the store itself private to the operator.
+
+Staging copies only verified public files into a numbered generation.
+Promoting rechecks the actual files, role chain, expiry, package signatures
+and dependency graph. Only the current publisher generation can advance a
+channel. Promotion atomically switches a relative symlink on one filesystem.
+Older generations remain available for inspection. To revert a package,
+publish a corrected release in a newer generation. Refresh expiring
+metadata and promote it before clients reach the expiry deadline.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a
