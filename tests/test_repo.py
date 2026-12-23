@@ -2265,6 +2265,27 @@ class RepositoryTest(unittest.TestCase):
         self.cli("install", "--repo", "example.postcard", error="hash mismatch")
         self.assertIn("No installed", self.cli("list"))
 
+    def test_mirror_export_native_install_and_withdrawal(self):
+        requests = self.enroll_pair()
+        repo.publish(self.base, [], withdraw=["example.postcard"])
+        self.cli("auto-refresh", "check")
+        self.assertIn("absent from catalog", self.cli("auto-update", "plan", "example.postcard"))
+        self.assertIn("example.postcard", self.cli("list"))
+        self.cli("install", "--repo", "example.postcard", error="not in repository")
+        self.publish_pair(2)
+        snapshot = self.base / "snapshot"
+        repo.export(self.base, snapshot)
+        self.public.rename(self.base / "original")
+        snapshot.rename(self.public)
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+        self.assertEqual(sum(path.startswith("/pool/") for path in requests), 2)
+        self.cli("remove", "example.postcard")
+        self.cli("remove", "example.hello")
+        self.cli("install", "--repo", "example.postcard")
+        self.assertIn("Checked 2 package(s)", self.cli("check"))
+
     def test_reference_client(self):
         cache = self.base / "tuf"
         cache.mkdir()
