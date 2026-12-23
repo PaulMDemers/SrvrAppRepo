@@ -129,6 +129,13 @@ srvpkg auto-update enable example.hello || exit 1
             setup += """srvpkg install --repo example.postcard || exit 1
 srvpkg auto-update enable example.postcard || exit 1
 """
+        if catalog == "missing":
+            setup += """srvpkg trust /fat/repo/publisher.hex Reference || exit 1
+srvpkg install --repo example.postcard || exit 1
+srvapp run example.postcard -- --check || exit 1
+srvpkg list || exit 1
+srvpkg auto-update enable example.postcard --install-missing || exit 1
+"""
         setup += "echo catalog-ready\n"
         verify = PROFILE + """srvpkg source || exit 1
 srvpkg search hello || exit 1
@@ -146,6 +153,14 @@ srvpkg rollback --group example.hello example.postcard || exit 1
 srvpkg auto-update status example.hello || exit 1
 srvpkg auto-update status example.postcard || exit 1
 srvpkg list || exit 1
+"""
+        if catalog == "missing":
+            verify += """srvapp run example.postcard -- --check || exit 1
+srvpkg auto-update status example.hello || exit 1
+if srvpkg remove example.hello; then exit 1; fi
+srvpkg rollback example.postcard || exit 1
+srvapp run example.postcard -- --check || exit 1
+srvpkg remove example.hello || exit 1
 """
         verify += "srvpkg auto-refresh disable || exit 1\necho catalog-ok\n"
         image.add_directory_files("repo", {
@@ -196,9 +211,11 @@ def scheduled_refresh(timestamp, original, send):
 def catalog_refresh(base, send, catalog):
     from desktop_foundation_smoke import QMP
 
-    send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"Automatic catalog refresh enabled.")
+    initial = send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"Automatic catalog refresh enabled.")
+    if catalog == "missing" and (b"example.hello\t" in initial or b"Postcard from bundle:" not in initial):
+        raise RuntimeError("expected standalone Postcard without Hello")
     packages = [repo.hello(base, 2)]
-    if catalog == "dependencies":
+    if catalog in ("dependencies", "missing"):
         packages.append(repo.build_app(base, "postcard", 2, hello_revision=2))
     repo.publish(base, packages)
     qmp = QMP(base / "qmp.sock")
@@ -209,6 +226,14 @@ def catalog_refresh(base, send, catalog):
     finally:
         qmp.stream.close()
         qmp.sock.close()
+    if catalog == "missing":
+        send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
+             b"example.postcard\t1.0.0-2", b"Postcard from example.hello: Hello from SrvrOS!",
+             b"Automatic updates for example.hello disabled.", b"exact package dependency",
+             b"Activated example.postcard 1.0.0-1", b"Postcard from bundle: Greetings from Postcard!",
+             b"Removed example.hello", b"catalog-ok")
+        print("PASS: desktop installed missing Hello with Postcard and rollback restored standalone mode")
+        return
     if catalog == "dependencies":
         send("run /fat/bin/sh /fat/repo/second.sh", b"Generation: 2", b"example.hello\t1.0.0-2",
              b"example.postcard\t1.0.0-2", b"Postcard from example.hello: Hello from SrvrOS!",
@@ -321,6 +346,8 @@ if __name__ == "__main__":
                          help="check automatic app upgrades at desktop login")
     desktop.add_argument("--dependency-updates", dest="catalog", action="store_const", const="dependencies",
                          help="check coordinated exact dependency upgrades and rollback")
+    desktop.add_argument("--missing-dependencies", dest="catalog", action="store_const", const="missing",
+                         help="install a new dependency during a desktop upgrade")
     args = parser.parse_args()
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
@@ -329,7 +356,10 @@ if __name__ == "__main__":
         repo.initialize(base)
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
-        repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
+        if args.catalog == "missing":
+            repo.publish(base, [repo.build_app(base, "postcard", 1, standalone=True)])
+        else:
+            repo.publish(base, [repo.hello(base, 1), repo.build_app(base, "postcard", 1)])
         with mirror(base) as origin:
             automatic = args.auto_ca or args.background_ca
             exercise(base, origin, args.system_ca or automatic, automatic, args.background_ca, args.catalog)

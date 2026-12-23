@@ -1,5 +1,5 @@
-/* The greeting is deliberately owned by Hello. Resolve the active bundle
- * on every launch so a replacement never leaves a stale generation path. */
+/* Standalone releases include their own greeting. Other releases resolve
+ * the installed Hello bundle on each launch. */
 #include <srvros/account_store_session.h>
 #include <srvros/app_store.h>
 #include <srvros/desk_app.h>
@@ -11,11 +11,20 @@
 static struct desk_app app;
 
 static int read_greeting(char *text, size_t capacity) {
+    char path[SRV_BUNDLE_PATH];
+    if (srv_bundle_resource_path(path, sizeof(path), "greeting.txt")) {
+        FILE *local = fopen(path, "r");
+        if (local) {
+            char *line = fgets(text, capacity, local);
+            if (fclose(local) || !line) return 0;
+            text[strcspn(text, "\r\n")] = 0;
+            return 2;
+        }
+    }
     struct srv_profile_session session;
     struct srv_bundle hello;
     if (!srv_profile_session_from_env(&session) || !srv_profile_has_store(&session) ||
         srv_bundle_find_profile(session.home, "example.hello", &hello) != SRV_BUNDLE_OK) return 0;
-    char path[SRV_BUNDLE_PATH];
     int length = snprintf(path, sizeof(path), "%s/Contents/resources/greeting.txt", hello.root);
     if (length <= 0 || (size_t)length >= sizeof(path)) return 0;
     FILE *file = fopen(path, "r");
@@ -57,12 +66,13 @@ static void paint(struct desk_canvas *c, const char *greeting) {
 
 int main(int argc, char **argv) {
     char greeting[96];
-    if (!read_greeting(greeting, sizeof(greeting))) {
+    int source = read_greeting(greeting, sizeof(greeting));
+    if (!source) {
         fputs("Postcard needs the greeting from the installed Hello app.\n", stderr);
         return 1;
     }
     if (argc == 2 && !strcmp(argv[1], "--check")) {
-        printf("Postcard from example.hello: %s\n", greeting);
+        printf("Postcard from %s: %s\n", source == 2 ? "bundle" : "example.hello", greeting);
         return 0;
     }
     if (desk_app_open(&app, "Postcard", 440, 300)) return 1;

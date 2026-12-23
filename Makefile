@@ -2,7 +2,7 @@ PYTHON ?= .venv/bin/python
 SRVROS ?= ../SrvrOS
 export SRVROS
 
-.PHONY: build test vm vm-system-ca vm-auto-ca vm-background-ca vm-catalog vm-app-updates vm-dependency-updates
+.PHONY: build test vm vm-system-ca vm-auto-ca vm-background-ca vm-catalog vm-app-updates vm-dependency-updates vm-missing-dependencies
 build:
 	$(MAKE) -C $(SRVROS) -f Makefile -f $(CURDIR)/packages/postcard/build.mk \
 		build/srvrapprepo/postcard.elf build/examples/hello-bundle/hello.elf build/tools/srvapp-host build/tools/srvpkg-host
@@ -10,8 +10,8 @@ build:
 test: build
 	$(PYTHON) -m unittest discover -s tests -v
 
-vm vm-system-ca vm-auto-ca vm-background-ca vm-catalog vm-app-updates vm-dependency-updates: build
+vm vm-system-ca vm-auto-ca vm-background-ca vm-catalog vm-app-updates vm-dependency-updates vm-missing-dependencies: build
 	$(MAKE) -C $(SRVROS) all build/srvros.exfat
 	$(PYTHON) vm_smoke.py $(if $(filter vm-system-ca,$@),--system-ca) $(if $(filter vm-auto-ca,$@),--auto-ca) \
 		$(if $(filter vm-background-ca,$@),--background-ca) $(if $(filter vm-catalog,$@),--catalog) $(if $(filter vm-app-updates,$@),--app-updates) \
-		$(if $(filter vm-dependency-updates,$@),--dependency-updates)
+		$(if $(filter vm-dependency-updates,$@),--dependency-updates) $(if $(filter vm-missing-dependencies,$@),--missing-dependencies)
