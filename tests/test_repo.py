@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import ssl
+import struct
 import subprocess
 import tempfile
 import threading
@@ -90,6 +91,148 @@ class RepositoryTest(unittest.TestCase):
         self.trust()
         self.cli("install", "--repo", "example.hello")
         return url, requests
+
+    def enroll_pair(self, before_get=None):
+        repo.publish(self.base, [repo.build_app(self.base, "postcard", 1)])
+        _, requests = self.installed_mirror(before_get)
+        self.cli("install", "--repo", "example.postcard")
+        self.cli("auto-refresh", "enable")
+        for name in ("hello", "postcard"):
+            self.cli("auto-update", "enable", "example." + name)
+        requests.clear()
+        return requests
+
+    def publish_pair(self, revision):
+        hello = repo.hello(self.base, revision)
+        postcard = repo.build_app(self.base, "postcard", revision, hello_revision=revision)
+        repo.publish(self.base, [hello, postcard])
+        return postcard
+
+    def test_dependency_update_and_group_rollback(self):
+        requests = self.enroll_pair()
+        self.publish_pair(2)
+        self.cli("auto-update", "check")
+        self.assertEqual(sum(path.startswith("/pool/") for path in requests), 2)
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+        self.publish_pair(3)
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-3"), 2)
+        self.cli("rollback", "example.postcard", error="dependency")
+        self.cli("rollback", "--group", "example.hello", "example.hello", error="conflicts")
+        self.assertEqual(self.cli("list").count("1.0.0-3"), 2)
+        self.cli("clean")
+        self.cli("rollback", "--group", "example.postcard", "example.hello")
+        for name in ("hello", "postcard"):
+            self.assertIn("disabled", self.cli("auto-update", "status", "example." + name))
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+
+    def test_dependency_group_rejects_damage_and_failed_commit(self):
+        self.enroll_pair()
+        postcard = self.publish_pair(2)
+        pool = self.public / "pool" / (hashlib.sha256(postcard.read_bytes()).hexdigest() + ".srvpkg")
+        pool.write_bytes(b"x" * postcard.stat().st_size)
+        self.cli("auto-update", "check", error="hash mismatch")
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+        shutil.copyfile(postcard, pool)
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        blocker = store / ".package-group.pending"
+        blocker.mkdir()
+        self.cli("auto-update", "check", error="storage")
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+        blocker.rmdir()
+        self.cli("clean")
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+
+    def test_dependency_group_finishes_interrupted_publication(self):
+        self.enroll_pair()
+        store = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps"
+        names = ("example.hello", "example.postcard")
+        markers = [store / name / "active" for name in names]
+        old = markers[1].read_bytes()
+        self.publish_pair(2)
+        self.cli("auto-update", "check")
+        new = markers[1].read_bytes()
+        # Simulate a stop after committing the group and writing one marker.
+        record = struct.pack("<I", 2)
+        for name, path in zip(names, markers):
+            record += struct.pack("64s40s40s", name.encode(), *path.read_bytes().splitlines())
+        journal = store / ".package-group"
+        journal.write_bytes(record.ljust(4 + 16 * 144, b"\0"))
+        markers[1].write_bytes(old)
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+        self.cli("clean")
+        self.assertFalse(journal.exists())
+        self.assertEqual(markers[1].read_bytes(), new)
+        self.cli("rollback", "--group", *names)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+
+    def test_shared_dependency_requires_every_pin_to_be_satisfied(self):
+        repo.publish(self.base, [self.fixture("reader", [("hello", 1)])])
+        requests = self.enroll_pair()
+        self.cli("install", "--repo", "example.reader")
+        self.publish_pair(2)
+        repo.publish(self.base, [self.fixture("reader", [("hello", 2)], revision=2)])
+        requests.clear()
+        self.cli("auto-update", "check", error="dependency")
+        self.assertEqual(sum(path.startswith("/pool/") for path in requests), 2)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 3)
+        self.cli("auto-update", "enable", "example.reader")
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 3)
+        self.cli("rollback", "--group", "example.hello", "example.postcard", error="dependency")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 3)
+
+    def test_dependency_update_rejects_cycles_then_moves_a_chain(self):
+        repo.publish(self.base, [self.fixture("reader", [("hello", 1)]),
+                                 self.fixture("shelf", [("reader", 1)])])
+        self.installed_mirror()
+        self.cli("install", "--repo", "example.shelf")
+        self.cli("auto-refresh", "enable")
+        apps = ["example.shelf", "example.reader", "example.hello"]
+        for app in apps:
+            self.cli("auto-update", "enable", app)
+        repo.publish(self.base, [self.fixture("hello", [("shelf", 2)], revision=2),
+                                 self.fixture("reader", [("hello", 2)], revision=2),
+                                 self.fixture("shelf", [("reader", 2)], revision=2)])
+        self.cli("auto-update", "check", error="dependency")
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 3)
+        repo.publish(self.base, [repo.hello(self.base, 3),
+                                 self.fixture("reader", [("hello", 3)], revision=3),
+                                 self.fixture("shelf", [("reader", 3)], revision=3)])
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-3"), 3)
+        self.cli("rollback", "--group", *apps)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 3)
+
+    def test_dependency_group_rechecks_consent_after_last_download(self):
+        waiting = threading.Event()
+        release = threading.Event()
+        armed = threading.Event()
+        downloads = []
+
+        def pause(path):
+            if armed.is_set() and path.startswith("/pool/"):
+                downloads.append(path)
+                if len(downloads) == 2:
+                    waiting.set()
+                    release.wait(timeout=12)
+
+        self.enroll_pair(pause)
+        self.publish_pair(2)
+        armed.set()
+        with subprocess.Popen([repo.OS / "build/tools/srvpkg-host", "auto-update", "check"],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertTrue(waiting.wait(timeout=6))
+                self.cli("auto-update", "disable", "example.hello")
+            finally:
+                release.set()
+            _, stderr = proc.communicate(timeout=6)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("disabled during download", stderr)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
 
     def test_automatic_updates_require_consent_and_respect_rollback(self):
         url, requests = self.installed_mirror()
