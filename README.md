@@ -870,7 +870,9 @@ with the same `--store` and `--system-key` options. Rebuild after changing
 the selection. Live system updates and boot-slot deployment remain separate.
 
 Run `make vm-system-packages` for an HTTPS installation, upgrade,
-rollback and launch from a disposable image.
+rollback and launch from a disposable image. The guest launches the app
+without a profile and from two separate profiles. Neither profile can
+remove the system package.
 
 ## Scope
 

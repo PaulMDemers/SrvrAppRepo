@@ -467,7 +467,20 @@ def system_package_disk(base, origin):
     build = repo.OS / "build/userspace"
     subprocess.run([sys.executable, repo.OS / "tools/mk_exfat_image.py", disk,
                     f"--system-store={store}", f"--system-key={key}",
-                    *(f"{name}={build}/{name}.elf" for name in ("cat", "sh", "srvapp"))], check=True)
+                    *(f"{name}={build}/{name}.elf" for name in ("cat", "mkdir", "sh", "srvapp", "srvpkg"))],
+                   check=True)
+    image = ExfatFixture(disk.read_bytes())
+    scripts = {}
+    for index in (1, 2):
+        setup = PROFILE.replace("repo-test", f"system-profile-{index}").replace("12345678-", f"{index}2345678-")
+        scripts[f"profile{index}.sh"] = (setup + """mkdir -p $XDG_CONFIG_HOME $XDG_DATA_HOME $XDG_CACHE_HOME || exit 1
+srvpkg list || exit 1
+if srvpkg remove example.system-hello; then exit 1; fi
+srvapp run example.system-hello -- --check || exit 1
+echo system-profile-ok
+""").encode()
+    image.add_directory_files("repo", scripts)
+    disk.write_bytes(image.data)
     return disk
 
 
@@ -528,7 +541,11 @@ def exercise(base, origin, system, automatic, background, catalog, addons=False)
                 send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 1", b"exited status=0")
                 send("run /usr/bin/srvapp run example.system-hello -- --check",
                      b"Bundle resource: Hello from SrvrOS!", b"exited status=0")
-                print("PASS: signed system install, upgrade, rollback and launch without a profile")
+                for index in (1, 2):
+                    send(f"run /usr/bin/sh /fat/repo/profile{index}.sh", b"No installed profile packages.",
+                         b"Package is not active in this profile.", b"Bundle resource: Hello from SrvrOS!",
+                         b"system-profile-ok")
+                print("PASS: system install, upgrade, rollback and shared launch with and without profiles")
                 return
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
             if catalog:
