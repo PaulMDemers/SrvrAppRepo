@@ -270,6 +270,23 @@ Use `srvpkg auto-update disable example.hello` to stop automatic resumption.
 Explicitly enabling updates again allows another attempt at the rejected
 release.
 
+### Inspect package history
+
+```sh
+srvpkg history
+srvpkg history example.hello
+srvpkg history --failed
+```
+
+The `make vm-auto-resume` guest also checks Hello's history. Read from
+the top to see revision 3 resume updates, revision 2 suspended, revision 1
+restored, and the original crash on revision 2. Use
+`srvpkg history example.hello --failed` to isolate the failed launch.
+Omit the package ID to include dependency changes and cleanup totals.
+
+The client keeps the last 128 events per profile on a best-effort basis.
+History stays on the device. It requires no new mirror files or metadata.
+
 ### Recover a coordinated dependency update
 
 Run `make vm-coordinated-rollback` to have the desktop update Hello and

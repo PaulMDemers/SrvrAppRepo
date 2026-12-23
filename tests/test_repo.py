@@ -63,6 +63,14 @@ class RepositoryTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
+    def switch_profile(self):
+        home = self.base / "second"
+        home.mkdir()
+        self.env.update(HOME=str(home), SRVROS_DESKTOP_HOME=str(home),
+                        XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
+                        XDG_CACHE_HOME=str(home / ".cache"),
+                        SRVROS_PROFILE_ID="22345678-1234-4234-8234-123456789abc")
+
     def trust(self):
         self.cli("trust", self.base / "private/publisher.hex", "Local publisher")
 
@@ -393,6 +401,83 @@ class RepositoryTest(unittest.TestCase):
         self.assertFalse(current.exists())
         self.assertTrue(previous.exists())
 
+    def test_history_rollback_cleanup_and_resume(self):
+        app, _, _, _ = self.upgraded_hello()
+        self.cli("auto-clean", "enable")
+        self.reject_hello_update(app)
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        self.cli("auto-update", "check")
+        history = self.cli("history", app.name)
+        rows = [line.split("\t") for line in history.splitlines()[1:]]
+        self.assertEqual([(r[2], r[4]) for r in rows], [
+            ("resume", "1.0.0-3"), ("suspend", "1.0.0-2"), ("auto-rollback", "1.0.0-1"),
+            ("launch", "1.0.0-2"), ("auto-update", "1.0.0-2"), ("install", "1.0.0-1")])
+        self.assertEqual(datetime.fromisoformat(rows[0][0].replace("Z", "+00:00")).tzinfo, timezone.utc)
+        self.assertIn("failed\tlaunch\texample.hello\t1.0.0-2\tLaunch failure.", self.cli("history", "--failed"))
+        self.assertIn("ok\tclean\t-\t-\tRemoved 1 generation", self.cli("history"))
+
+    def test_history_filters_dependencies_and_preview(self):
+        self.assertIn("No matching", self.cli("history"))
+        self.install_chain()
+        self.cli("remove", "example.hello", error="dependency")
+        before = self.cli("history")
+        self.assertIn("install-dependency\texample.hello\t1.0.0-1", before)
+        self.assertIn("install\texample.both\t1.0.0-1", before)
+        self.cli("auto-remove", "plan")
+        self.cli("auto-clean", "plan")
+        self.cli("list")
+        self.assertEqual(before, self.cli("history"))
+        self.cli("auto-remove", "enable")
+        self.cli("remove", "example.both")
+        self.assertIn("auto-remove\texample.hello", self.cli("history", "example.hello"))
+        failed = self.cli("history", "--failed", "example.hello")
+        self.assertIn("failed\tremove\texample.hello\t-\tAn exact package dependency", failed)
+        self.assertEqual(failed, self.cli("history", "example.hello", "--failed"))
+        self.assertEqual(len(failed.splitlines()), 2)
+        self.assertIn("No matching", self.cli("history", "example.hell"))
+        for args in (("--failed", "--failed"), ("--unknown",), ("a", "b"), ("../bad",)):
+            self.cli("history", *args, error="Usage")
+
+    def test_history_limit_and_private_arguments(self):
+        self.trust()
+        self.cli("install", self.first)
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository"
+        log = config / "history.tsv"
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        log.write_bytes(log.read_bytes() * 128)
+        self.cli("install", self.base / "private-argument", error="srvpkg:")
+        history = self.cli("history")
+        self.assertEqual(len(history.splitlines()), 129)
+        self.assertIn("failed\tinstall\t-\t-", history.splitlines()[1])
+        self.assertNotIn("private-argument", history)
+        self.assertNotIn(str(self.base), history)
+        self.cli("rollback", "example.hello", error="No rollback")
+        self.assertIn("failed\trollback\texample.hello", self.cli("history", "--failed"))
+        self.switch_profile()
+        self.assertIn("No matching", self.cli("history"))
+
+    def test_history_storage_failure_is_nonfatal(self):
+        self.trust()
+        self.cli("install", self.first)
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository"
+        log = config / "history.tsv"
+        original = log.read_bytes()
+        with (config / ".history-lock").open("r+") as lock:
+            fcntl.lockf(lock, fcntl.LOCK_EX)
+            self.cli("install", repo.hello(self.base, 2))
+        self.assertEqual(log.read_bytes(), original)
+        log.write_bytes(original + b"damaged")
+        self.cli("history", error="Cannot read package history")
+        self.cli("rollback", "example.hello")
+        self.assertEqual(log.read_bytes(), original + b"damaged")
+        log.unlink()
+        log.symlink_to(self.root)
+        root = self.root.read_bytes()
+        self.cli("history", error="Cannot read package history")
+        self.cli("remove", "example.hello")
+        self.assertTrue(log.is_symlink())
+        self.assertEqual(self.root.read_bytes(), root)
+
     def test_auto_resume_waits_for_newer_release_after_cleanup(self):
         app, rejected, _, requests = self.upgraded_hello()
         self.cli("auto-clean", "enable")
@@ -545,6 +630,10 @@ class RepositoryTest(unittest.TestCase):
         self.assertEqual(self.cli("list").count("1.0.0-3"), 2)
         for name in ("example.hello", "example.postcard"):
             self.assertIn("enabled", self.cli("auto-update", "status", name))
+            history = self.cli("history", name)
+            self.assertIn(f"resume\t{name}\t1.0.0-3\tgroup", history)
+            self.assertIn(f"auto-rollback\t{name}\t1.0.0-1", history)
+        self.assertEqual(self.cli("history", "--failed").count("failed\tlaunch\t"), 1)
 
     def test_auto_resume_rechecks_consent_during_download(self):
         waiting, release = threading.Event(), threading.Event()
@@ -1515,12 +1604,7 @@ class RepositoryTest(unittest.TestCase):
         self.assertIn("Activated system CA generation 1", self.cli("update", alternate, self.root))
         self.assertTrue(self.record.read_bytes().endswith(self.bundle.read_bytes()))
         first = self.env.copy()
-        home = self.base / "second"
-        home.mkdir()
-        self.env.update(HOME=str(home), SRVROS_DESKTOP_HOME=str(home),
-                        XDG_CONFIG_HOME=str(home / ".config"), XDG_DATA_HOME=str(home / ".local/share"),
-                        XDG_CACHE_HOME=str(home / ".cache"),
-                        SRVROS_PROFILE_ID="22345678-1234-4234-8234-123456789abc")
+        self.switch_profile()
         requests.clear()
         self.cli("update", url, self.root)
         self.assertFalse(any(path.startswith("/trust/pool/") for path in requests))
