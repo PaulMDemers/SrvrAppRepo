@@ -401,6 +401,115 @@ class RepositoryTest(unittest.TestCase):
         self.assertFalse(current.exists())
         self.assertTrue(previous.exists())
 
+    def test_holds_offline_and_profile_scoped(self):
+        self.assertIn("No package holds", self.cli("holds"))
+        self.cli("hold", "../bad", error="Invalid package ID")
+        for name in ("example.hello", "example.reader", "example.hello"):
+            self.cli("hold", name)
+        self.assertCountEqual(self.cli("holds").splitlines(), ["example.hello", "example.reader"])
+        self.cli("unhold", "example.reader")
+        self.assertEqual(self.cli("holds").strip(), "example.hello")
+        self.trust()
+        self.cli("install", self.first)
+        self.cli("remove", "example.hello")
+        self.assertEqual(self.cli("holds").strip(), "example.hello")
+        self.assertIn("ok\tunhold\texample.reader", self.cli("history"))
+        self.switch_profile()
+        self.assertIn("No package holds", self.cli("holds"))
+
+    def test_holds_keep_enrollment_and_rejection(self):
+        app, _, _, requests = self.upgraded_hello()
+        self.reject_hello_update(app)
+        self.cli("hold", app.name)
+        self.assertIn("held", self.cli("auto-update", "status", app.name))
+        requests.clear()
+        self.cli("auto-update", "check")
+        self.assertIn("Held", self.cli("auto-update", "plan"))
+        self.cli("unhold", app.name)
+        self.assertIn("Suspended", self.cli("auto-update", "plan"))
+        self.cli("hold", app.name)
+        repo.publish(self.base, [repo.hello(self.base, 3)])
+        self.cli("auto-update", "check")
+        self.assertFalse(any(p.startswith("/pool/") for p in requests))
+        self.cli("unhold", app.name)
+        self.assertIn("Resume", self.cli("auto-update", "plan"))
+        self.cli("auto-update", "check")
+        self.assertIn("1.0.0-3", self.cli("list"))
+
+    def test_holds_cancel_coordinated_update_during_download(self):
+        waiting, release = threading.Event(), threading.Event()
+        waiting.set()
+
+        def pause(path):
+            if path.startswith("/pool/") and not waiting.is_set():
+                waiting.set()
+                release.wait(timeout=15)
+
+        self.enroll_pair(pause)
+        self.publish_pair(2)
+        waiting.clear()
+        with subprocess.Popen([repo.OS / "build/tools/srvpkg-host", "auto-update", "check"],
+                              env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                self.assertTrue(waiting.wait(timeout=10))
+                self.cli("hold", "example.hello")
+            finally:
+                release.set()
+            _, stderr = proc.communicate(timeout=10)
+            self.assertNotEqual(proc.returncode, 0, stderr)
+            self.assertIn("held during download", stderr)
+        self.assertEqual(self.cli("list").count("1.0.0-1"), 2)
+        self.cli("unhold", "example.hello")
+        self.cli("auto-update", "check")
+        self.assertEqual(self.cli("list").count("1.0.0-2"), 2)
+
+    def test_holds_block_new_dependency_and_recovery_removal(self):
+        requests = self.allow_missing()
+        self.cli("hold", "example.reader")
+        repo.publish(self.base, [self.fixture("hello", [("reader", 1)], revision=2),
+                                 self.fixture("reader", [])])
+        self.cli("auto-update", "check", error="dependency")
+        self.assertEqual(sum(p.startswith("/pool/") for p in requests), 1)
+        self.assertNotIn("example.reader", self.cli("list"))
+        self.assertIn("Dependency is held.", self.cli("history", "example.reader", "--failed"))
+        self.cli("unhold", "example.reader")
+        self.cli("auto-update", "check")
+        self.cli("hold", "example.reader")
+        self.cli("auto-remove", "enable")
+        app = Path(self.env["XDG_DATA_HOME"]) / "srvros/apps/example.hello"
+        self.reject_hello_update(app)
+        self.assertIn("example.reader", self.cli("list"))
+        self.assertIn("No unused", self.cli("auto-remove", "plan"))
+        self.cli("unhold", "example.reader")
+        self.assertIn("example.reader", self.cli("auto-remove", "check"))
+
+    def test_marks_manual_retains_chain_and_auto_requires_active_pin(self):
+        self.install_chain()
+        self.cli("mark", "auto", "example.both", error="No active package requires")
+        self.cli("mark", "manual", "example.left")
+        self.assertIn("Dependency mark: none", self.cli("show", "example.left"))
+        self.cli("mark", "manual", "example.right")
+        self.cli("mark", "auto", "example.right")
+        self.assertIn("Dependency mark: automatic", self.cli("show", "example.right"))
+        self.assertIn("ok\tmark-auto\texample.right", self.cli("history"))
+        self.cli("auto-remove", "enable")
+        self.cli("remove", "example.both")
+        current = self.cli("list")
+        self.assertIn("example.hello", current)
+        self.assertIn("example.left", current)
+        self.assertNotIn("example.right", current)
+        self.cli("mark", "auto", "example.left", error="No active package requires")
+        self.cli("mark", "manual", "example.absent", error="not active")
+        self.cli("mark", "manual", "../other", error="Invalid package ID")
+        self.cli("mark", "unknown", "example.hello", error="Usage")
+
+    def test_marks_preserve_rollback_protection(self):
+        self.enroll_pair()
+        self.publish_pair(2)
+        self.cli("auto-update", "check")
+        self.cli("mark", "auto", "example.hello", error="rollback-protected")
+        self.assertIn("Rollback: 1.0.0-1", self.cli("show", "example.hello"))
+
     def test_update_plan_uses_only_cached_metadata(self):
         _, requests = self.installed_mirror()
         self.assertIn("Paused", self.cli("auto-update", "plan"))

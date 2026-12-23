@@ -216,6 +216,12 @@ srvpkg auto-update status example.hello || exit 1
 srvpkg auto-update status example.postcard || exit 1
 srvpkg list || exit 1
 """
+        if catalog == "remove":
+            verify += """srvpkg mark manual example.hello || exit 1
+srvpkg mark auto example.hello || exit 1
+srvpkg hold example.hello || exit 1
+srvpkg auto-update plan example.hello || exit 1
+"""
         if catalog in ("missing", "remove", "clean"):
             verify += """srvapp run example.postcard -- --check || exit 1
 srvpkg auto-update status example.hello || exit 1
@@ -223,7 +229,15 @@ if srvpkg remove example.hello; then exit 1; fi
 srvpkg rollback example.postcard || exit 1
 srvapp run example.postcard -- --check || exit 1
 """
-            if catalog in ("remove", "clean"):
+            if catalog == "remove":
+                verify += """srvpkg auto-remove check || exit 1
+srvpkg remove example.postcard || exit 1
+srvpkg show example.hello || exit 1
+srvpkg unhold example.hello || exit 1
+srvpkg auto-remove check || exit 1
+srvpkg list || exit 1
+"""
+            elif catalog == "clean":
                 verify += """srvpkg auto-remove check || exit 1
 srvpkg remove example.postcard || exit 1
 srvpkg list || exit 1
@@ -326,6 +340,9 @@ def catalog_refresh(base, send, catalog):
     if catalog in ("missing", "remove", "clean"):
         outcome = ((b"No unused dependencies.", b"Removed unused dependency example.hello.",
                     b"No installed profile packages.") if catalog in ("remove", "clean") else (b"Removed example.hello",))
+        if catalog == "remove":
+            outcome += (b"Marked example.hello manual.", b"Marked example.hello automatic.",
+                        b"1.0.0-2\tno\tHeld", b"Dependency mark: automatic", b"Unheld example.hello.")
         if catalog == "clean":
             if b"Removed 1 generation(s)" not in login:
                 raise RuntimeError("desktop did not clean interrupted install")
