@@ -204,6 +204,28 @@ in again. A plain `srvpkg auto-refresh check` only refreshes metadata.
 Run `make vm-app-updates` for a disposable desktop login that upgrades
 Hello automatically, launches it, rolls back and checks the opt-in state.
 
+### Restore an update that fails to launch
+
+Run `make vm-auto-rollback` for a disposable desktop test. The worker updates
+Hello at login. The test removes the new executable in the guest, checks
+that a failed launch restores revision 1, then launches it and reclaims the
+failed generation.
+
+To opt in for a profile, run the following in the guest.
+
+```sh
+srvpkg auto-rollback enable
+srvpkg auto-rollback status
+```
+
+The policy starts disabled. It covers independent automatic upgrades when
+launching by application ID. A failed bundle validation or a loader rejection
+can trigger recovery. Program exits and coordinated dependency upgrades are
+outside this first version. A recovered launch reports failure so you can
+decide when to retry. Check `srvpkg list` and `srvpkg auto-update status
+example.hello` before re-enrolling Hello once a fixed version is available.
+Use `srvpkg auto-rollback disable` to opt out.
+
 ### Install Postcard with its exact dependency
 
 Postcard uses the active Hello bundle's greeting at launch. Its recipe pins
