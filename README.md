@@ -299,6 +299,34 @@ Rolling back Postcard leaves Hello installed. Run
 `srvpkg auto-update enable example.postcard` without the flag to allow
 only upgrades of already installed packages.
 
+### Remove unused dependencies automatically
+
+Run `make vm-auto-remove` to exercise this policy in a disposable desktop
+profile. To try it in the previous example, start after the upgrade that
+installed Hello for Postcard.
+
+```sh
+srvpkg auto-remove status
+srvpkg auto-remove enable
+srvpkg rollback example.postcard
+srvpkg auto-remove plan
+srvpkg remove example.postcard
+srvpkg list
+srvpkg auto-remove disable
+```
+
+The preview keeps Hello because the other Postcard release still needs it.
+Removing Postcard also deactivates Hello if nothing else needs it. To keep
+Hello, explicitly run `srvpkg install --repo example.hello` before removing
+Postcard. Use `srvpkg clean` separately to reclaim inactive files.
+
+The setting starts disabled per profile. Only new implicit installations
+from a repository plan or `--install-missing` qualify. The client checks
+after a successful `remove` or `auto-update check`, including desktop
+checks. Run `srvpkg auto-remove check` for an immediate local pass while
+enabled. Preview works even with the policy disabled. The mirror needs no
+extra metadata or network request.
+
 ### Publish an upgrade
 
 In a second host terminal, make a higher packaging revision. For an existing
