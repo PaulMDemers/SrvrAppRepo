@@ -47,7 +47,7 @@ def mirror(base):
             server.shutdown()
 
 
-def system_iso(base, policy):
+def system_iso(base, policy, live=False):
     """Append a throwaway root only to a private copy of the boot archive."""
     build = repo.OS / "build"
     archive = base / "initramfs.tar"
@@ -63,7 +63,13 @@ def system_iso(base, policy):
                 data = io.BytesIO(anchors)
             if policy and member.name == "./etc/ssl/ca-update.conf":
                 continue
+            if live and member.name == "./etc/srvpkg-system.pub":
+                continue
             dst.addfile(member, data)
+        if live:
+            key = base / "private/publisher.hex"
+            key.chmod(0o644)
+            dst.add(key, arcname="./etc/srvpkg-system.pub")
         if policy:
             dst.add(policy, arcname="./etc/ssl/ca-update.conf")
     iso = base / "guest.iso"
@@ -493,6 +499,45 @@ def exercise(base, origin, system, automatic, background, catalog, addons=False)
     disk = system_package_disk(base, origin) if addons else disk_image(base, origin, system, background, catalog)
     iso = system_iso(base, policy) if system else repo.OS / "build/srvros-x86_64.iso"
     trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
+    boot(base, disk, iso, trust, automatic, background, catalog, addons)
+
+
+def live_system(base):
+    image = ExfatFixture((repo.OS / "build/srvros.exfat").read_bytes())
+    image.add_directory_files("repo", {
+        "first.srvpkg": repo.hello(base, 1).read_bytes(),
+        "second.srvpkg": repo.hello(base, 2).read_bytes(),
+    })
+    disk = base / "live.exfat"
+    disk.write_bytes(image.data)
+    iso = system_iso(base, None, live=True)
+    for phase in ("install", "restore"):
+        boot(base, disk, iso, live=phase)
+    print("PASS: live system installation, upgrade, reboot, rollback, launch and removal")
+
+
+def live_commands(send, phase):
+    tool = "run /usr/bin/srvpkg system "
+    ok = b"exited status=0"
+    if phase == "install":
+        send(tool + "verify /fat/repo/first.srvpkg", b"Verified example.system-hello", ok)
+        send(tool + "plan /fat/repo/first.srvpkg", b"Install example.system-hello", ok)
+        send(tool + "install /fat/repo/first.srvpkg", b"generation 1.", ok)
+        send(tool + "install /fat/repo/second.srvpkg", b"generation 2.", ok)
+        send(tool + "install /fat/repo/first.srvpkg", b"downgrade", b"exited status=1")
+        send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 2", ok)
+    else:
+        send(tool + "check", b"Checked example.system-hello 1.0.0-2", ok)
+        send(tool + "rollback", b"generation 3.", ok)
+        send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 1", ok)
+        send("run /usr/bin/srvapp run example.system-hello -- --check", b"Bundle resource: Hello from SrvrOS!", ok)
+        send(tool + "remove example.system-hello", b"generation 4.", ok)
+        send(tool + "check", b"generation 4.", ok)
+        send(tool + "clean", b"Removed 1 unused system archives.", ok)
+        send("run /usr/bin/srvapp run example.system-hello -- --check", b"exited status=1")
+
+
+def boot(base, disk, iso, trust=None, automatic=False, background=False, catalog=None, addons=False, live=None):
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
     cmd = ["qemu-system-x86_64", *accel, "-M", "q35", "-m", "512M",
            "-cdrom", str(iso), "-boot", "d",
@@ -537,6 +582,8 @@ def exercise(base, origin, system, automatic, background, catalog, addons=False)
 
         try:
             send("")
+            if live:
+                return live_commands(send, live)
             if addons:
                 send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 1", b"exited status=0")
                 send("run /usr/bin/srvapp run example.system-hello -- --check",
@@ -580,6 +627,7 @@ def exercise(base, origin, system, automatic, background, catalog, addons=False)
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live-system", action="store_true", help="install system packages on a running guest")
     parser.add_argument("--system-packages", action="store_true", help="boot a signed system application")
     parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
     parser.add_argument("--auto-ca", action="store_true", help="activate two signed CA generations")
@@ -611,15 +659,18 @@ if __name__ == "__main__":
     desktop.add_argument("--auto-resume", dest="catalog", action="store_const", const="resume",
                          help="skip a rejected release after cleanup and resume at a newer revision")
     args = parser.parse_args()
-    if args.system_packages and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
+    if (args.system_packages or args.live_system) and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
         parser.error("system package tests require a separate image")
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
-        repo.initialize(base, system=args.system_packages)
+        repo.initialize(base, system=args.system_packages or args.live_system)
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
+        if args.live_system:
+            live_system(base)
+            sys.exit(0)
         if args.system_packages:
             repo.publish(base, [repo.hello(base, 1)])
         elif args.catalog in STANDALONE_UPDATES:

@@ -867,12 +867,42 @@ matched ISO. Check `/usr/share/system-hello/version`, then run
 `srvapp run example.system-hello -- --check`. The store supports offline
 `list`, `remove ID` and `rollback` using `../SrvrOS/tools/srvpkg_system.py`
 with the same `--store` and `--system-key` options. Rebuild after changing
-the selection. Live system updates and boot-slot deployment remain separate.
+the selection. Use the live workflow below for add-ons to a running system.
 
 Run `make vm-system-packages` for an HTTPS installation, upgrade,
 rollback and launch from a disposable image. The guest launches the app
 without a profile and from two separate profiles. Neither profile can
 remove the system package.
+
+### Live system installation
+
+Run `make vm-live-system` to install and upgrade System Hello inside
+SrvrOS, reboot the disposable disk, verify its files, roll back, launch
+the restored app and remove it. The fixture provisions a private copy
+of the boot image and leaves the regular guest image unchanged.
+
+For a manual trial use the system mirror above. Transfer the **public**
+hex key `build/system/private/publisher.hex` to the trusted image builder
+as `initramfs/etc/srvpkg-system.pub`. Check it against the provisioned
+publisher PEM before rebuilding the ISO. Keep the private key on the
+publisher. Place the signed archive on the disposable guest volume at
+`/fat/repo/first.srvpkg`. In the administrative shell run
+
+```sh
+srvpkg system verify /fat/repo/first.srvpkg
+srvpkg system plan /fat/repo/first.srvpkg
+srvpkg system install /fat/repo/first.srvpkg
+srvpkg system check
+srvapp run example.system-hello -- --check
+srvpkg system remove example.system-hello
+srvpkg system rollback
+```
+
+Local installs authenticate the publisher directly. Pass all dependencies
+as additional archives. Stop app launches while applying changes. If
+interrupted, run `srvpkg system recover` before resuming use. See the
+[SrvrOS live installation guide](https://github.com/PaulMDemers/SrvrOS/blob/main/docs/software-packages.md#live-system-installation)
+for ownership, storage limits and recovery.
 
 ## Scope
 
