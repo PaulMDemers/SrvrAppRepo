@@ -957,6 +957,14 @@ SrvrOS, reboot the disposable disk, verify its files, roll back, launch
 the restored app and remove it. The fixture provisions a private copy
 of the boot image and leaves the regular guest image unchanged.
 
+Run `make vm-power-recovery` to kill QEMU immediately before and after
+publication of the active catalog. The test boots the same disposable
+disk three times, checks the recovered revision, launches the app and
+verifies downgrade protection and rollback. Only the private test ISO has
+the installer with stop points. The guest never handles a shutdown request.
+These tests cover completed filesystem operations. They cannot simulate a
+torn sector or a controller that ignores flushes.
+
 For a manual trial use the system mirror above. Transfer the **public**
 hex key `build/system/private/publisher.hex` to the trusted image builder
 as `initramfs/etc/srvpkg-system.pub`. Check it against the provisioned

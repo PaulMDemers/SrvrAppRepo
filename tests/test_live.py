@@ -44,7 +44,7 @@ class LiveTest(unittest.TestCase):
         if hasattr(self, "ca"):
             env["SSL_CERT_FILE"] = str(self.ca)
         if interrupt:
-            env["SRVPKG_TEST_INTERRUPT"] = "1"
+            env["SRVPKG_TEST_INTERRUPT"] = "1" if interrupt is True else interrupt
         result = subprocess.run([repo.OS / "build/tools/srvpkg-host", "system", *args],
                                 capture_output=True, text=True, env=env)
         output = result.stdout + result.stderr
@@ -93,6 +93,100 @@ class LiveTest(unittest.TestCase):
         self.client("recover")
         self.assertIn("revision 1", self.version.read_text())
         self.assertIn("generation 1.", self.client("check"))
+
+    def test_power_loss_before_publication(self):
+        self.client("install", self.first)
+        second = repo.hello(self.base, 2)
+        store = self.volume / "var/srvpkg"
+        original = (store / "active").read_bytes()
+        for phase in ("pending", "withdrawn", "payload", "applied"):
+            with self.subTest(phase=phase):
+                self.client("install", second, interrupt=phase)
+                self.assertIn("recover", self.client("clean", ok=False))
+                self.client("recover", interrupt="restored")
+                self.client("recover")
+                self.assertEqual((store / "active").read_bytes(), original)
+                self.assertIn("revision 1", self.version.read_text())
+                self.assertIn("generation 1.", self.client("check"))
+                self.assertIn("No pending", self.client("recover"))
+
+    def test_power_loss_catalog_reconstruction(self):
+        store = self.volume / "var/srvpkg"
+        active = store / "active"
+        self.client("install", self.first, interrupt=True)
+        active.write_bytes(b"partial")
+        active.chmod(0o660)
+        self.client("recover", ok=False)
+        self.assertEqual(active.read_bytes(), b"partial")
+        active.chmod(0o600)
+        self.client("recover")
+        self.assertFalse(active.exists())
+        self.assertFalse(self.version.exists())
+        self.client("install", self.first)
+        second = repo.hello(self.base, 2)
+        original = active.read_bytes()
+        for damage in (None, original[:10], original[:-65], original[:-3] + b"bad"):
+            self.client("install", second, interrupt=True)
+            if damage is None:
+                active.unlink()
+            else:
+                active.write_bytes(damage)
+            self.client("recover", interrupt="restored")
+            self.assertEqual(active.read_bytes(), original)
+            self.client("recover")
+            self.assertIn("1.0.0-1", self.client("check"))
+        active.write_bytes(original[:-65])
+        self.client("recover", ok=False)
+        self.client("check", ok=False)
+
+    def test_power_loss_after_commit(self):
+        self.client("install", self.first)
+        self.client("install", repo.hello(self.base, 2), interrupt="active")
+        self.assertIn("recover", self.client("rollback", ok=False))
+        actual = self.version.read_bytes()
+        self.version.write_bytes(b"local edit")
+        self.client("recover", ok=False)
+        self.assertEqual(self.version.read_bytes(), b"local edit")
+        self.version.write_bytes(actual)
+        self.assertIn("Verified committed", self.client("recover"))
+        self.assertIn("generation 2.", self.client("check"))
+        self.assertIn("revision 2", self.version.read_text())
+        self.assertIn("downgrade", self.client("install", self.first, ok=False))
+        self.client("rollback")
+        self.assertIn("1.0.0-1", self.client("check"))
+
+    def test_power_loss_conflicting_records(self):
+        store = self.volume / "var/srvpkg"
+        self.client("install", self.first)
+        stale = (store / "active").read_bytes()
+        self.client("install", repo.hello(self.base, 2))
+        self.client("remove", "example.system-hello", interrupt=True)
+        journal = store / "pending"
+        saved = journal.read_bytes()
+        for damage in (saved[:-1], saved[:12] + b"X" + saved[13:]):
+            journal.write_bytes(damage)
+            self.client("recover", ok=False)
+            self.assertFalse(self.version.exists())
+        journal.write_bytes(saved)
+        (store / "active").write_bytes(stale)
+        self.assertIn("conflict", self.client("recover", ok=False))
+        self.assertTrue(journal.exists())
+        self.assertFalse(self.version.exists())
+
+    def test_legacy_pending_upgrade(self):
+        self.client("install", self.first)
+        second = repo.hello(self.base, 2)
+        self.client("install", second, interrupt=True)
+        store = self.volume / "var/srvpkg"
+        size = (store / "active").stat().st_size - 65
+        for name in ("active", "pending"):
+            path = store / name
+            path.write_bytes((0x53504b31).to_bytes(4, "little") + path.read_bytes()[4:size])
+        self.client("recover")
+        self.assertIn("1.0.0-1", self.client("check"))
+        self.client("install", second)
+        self.assertEqual((store / "active").stat().st_size, size + 65)
+        self.assertIn("1.0.0-2", self.client("check"))
 
     def test_live_recovery_rejects_unexpected_files(self):
         self.client("install", self.first)

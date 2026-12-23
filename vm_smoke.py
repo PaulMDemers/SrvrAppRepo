@@ -48,7 +48,7 @@ def mirror(base):
             server.shutdown()
 
 
-def system_iso(base, policy, live=False, source=None):
+def system_iso(base, policy, live=False, source=None, power=False):
     """Append a throwaway root only to a private copy of the boot archive."""
     build = repo.OS / "build"
     archive = base / "initramfs.tar"
@@ -67,6 +67,8 @@ def system_iso(base, policy, live=False, source=None):
             if live and member.name in ("./etc/srvpkg-system.pub", "./etc/srvpkg-system.conf"):
                 continue
             dst.addfile(member, data)
+        if power:
+            dst.add(build / "srvrapprepo/cut.elf", arcname="./cut")
         if live:
             key = base / "private/publisher.hex"
             key.chmod(0o644)
@@ -617,7 +619,7 @@ def exercise(base, origin, system, automatic, background, catalog, addons=False)
     boot(base, disk, iso, system, automatic, background, catalog, addons)
 
 
-def live_system(base):
+def live_system(base, power=False):
     image = ExfatFixture((repo.OS / "build/srvros.exfat").read_bytes())
     image.add_directory_files("repo", {
         "first.srvpkg": repo.hello(base, 1).read_bytes(),
@@ -625,7 +627,12 @@ def live_system(base):
     })
     disk = base / "live.exfat"
     disk.write_bytes(image.data)
-    iso = system_iso(base, None, live=True)
+    iso = system_iso(base, None, live=True, power=power)
+    if power:
+        for phase in ("cut-before", "cut-after", "confirm"):
+            boot(base, disk, iso, live=phase)
+        print("PASS: forced QEMU power cuts before and after live catalog commit")
+        return
     for phase in ("install", "restore"):
         boot(base, disk, iso, live=phase)
     print("PASS: live system installation, upgrade, reboot, rollback, launch and removal")
@@ -644,7 +651,24 @@ def live_repository(base, origin):
 def live_commands(base, send, phase):
     tool = "run /usr/bin/srvpkg system "
     ok = b"exited status=0"
-    if phase == "remote":
+    if phase in ("cut-before", "cut-after", "confirm"):
+        if phase == "cut-before":
+            send(tool + "install /fat/repo/first.srvpkg", b"generation 1.", ok)
+        else:
+            send(tool + "check", b"srvpkg system recover", b"exited status=1")
+            committed = phase == "confirm"
+            send(tool + "recover", b"Verified committed" if committed else b"selection restored", ok)
+            send(tool + "check", b"Checked example.system-hello 1.0.0-2" if committed
+                 else b"Checked example.system-hello 1.0.0-1", ok)
+            send("run /usr/bin/cat /usr/share/system-hello/version",
+                 b"System Hello revision 2" if committed else b"System Hello revision 1", ok)
+            send("run /usr/bin/srvapp run example.system-hello -- --check", b"Bundle resource: Hello from SrvrOS!", ok)
+            if committed:
+                send(tool + "install /fat/repo/first.srvpkg", b"downgrade", b"exited status=1")
+                send(tool + "rollback", b"generation 3.", ok)
+                return
+        send(f"run /cut {phase[4:]} system install /fat/repo/second.srvpkg", cut=True)
+    elif phase == "remote":
         send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
         send(tool + "update", b"System repository generation 1, root 1", ok)
         send(tool + "search Hello", b"example.system-hello\t1.0.0-1", ok)
@@ -697,7 +721,7 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
         original = timestamp.read_bytes()
         timestamp.unlink()
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as vm:
-        def send(command, *markers, timeout=240, desktop=None, drive=None):
+        def send(command, *markers, timeout=240, desktop=None, drive=None, cut=False):
             if command:
                 vm.stdin.write(command.encode() + b"\n")
             output = bytearray()
@@ -714,11 +738,17 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
                     output.extend(data)
                     sys.stdout.buffer.write(data)
                     sys.stdout.flush()
+                    if cut and b"catalog power cut ready" in output:
+                        vm.kill()
+                        vm.wait(timeout=10)
+                        return
                     if desktop and b"catalog verified." in output and b"deskd: commit" in output:
                         for key in ("f10", "end", "ret"):
                             desktop.call("human-monitor-command", {"command-line": "sendkey " + key})
                             time.sleep(.3)
                         desktop = None
+            if cut:
+                raise RuntimeError("installer returned before power cut")
             for marker in markers:
                 if marker not in output:
                     raise RuntimeError(f"missing guest output {marker!r}")
@@ -777,6 +807,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     system_tests = parser.add_mutually_exclusive_group()
     system_tests.add_argument("--live-repository", action="store_true", help="install live system packages over HTTPS")
+    system_tests.add_argument("--power-recovery", action="store_true", help="kill QEMU across live catalog publication")
     system_tests.add_argument("--live-system", action="store_true", help="install system packages on a running guest")
     system_tests.add_argument("--system-packages", action="store_true", help="boot a signed system application")
     parser.add_argument("--system-ca", action="store_true", help="boot a disposable system trust store")
@@ -811,7 +842,7 @@ if __name__ == "__main__":
     desktop.add_argument("--auto-resume", dest="catalog", action="store_const", const="resume",
                          help="skip a rejected release after cleanup and resume at a newer revision")
     args = parser.parse_args()
-    addons = args.system_packages or args.live_system or args.live_repository
+    addons = args.system_packages or args.live_system or args.live_repository or args.power_recovery
     if addons and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
         parser.error("system package tests require a separate image")
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
@@ -825,8 +856,8 @@ if __name__ == "__main__":
             with mirror(base) as origin:
                 live_repository(base, origin)
             sys.exit(0)
-        if args.live_system:
-            live_system(base)
+        if args.live_system or args.power_recovery:
+            live_system(base, args.power_recovery)
             sys.exit(0)
         if args.system_packages:
             repo.publish(base, [repo.hello(base, 1)])
