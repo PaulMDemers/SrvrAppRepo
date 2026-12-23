@@ -720,6 +720,23 @@ Postcard recipe. The publisher currently permits incomplete catalogs.
   and the native C client against ephemeral loopback mirrors. Run tests and
   builds sequentially in a shared OS checkout.
 
+## Run the full test suite
+
+```sh
+make test
+make -j4 vm-all
+```
+
+Run these commands in sequence from the repository root. The first runs
+host integration tests against temporary profiles and loopback mirrors.
+The second builds the matched guest image once and runs every VM scenario
+in order, using a disposable disk and mirror for each. It requires QEMU.
+The build can use multiple jobs. Only one guest runs at a time.
+
+The VM run stops at the first failure. The last `Running` line gives the
+individual make target to retry, for example `make vm-dependency-updates`.
+Keep other builds and VM harnesses out of the shared checkout during the run.
+
 ## Scope
 
 This is a local development mirror. The native client supports one pinned

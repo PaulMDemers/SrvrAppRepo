@@ -8,7 +8,7 @@ VM_TESTS := vm vm-system-ca vm-auto-ca vm-background-ca vm-catalog vm-app-update
             vm-dependency-updates vm-missing-dependencies vm-auto-remove vm-auto-clean \
             vm-auto-rollback $(CRASH_TESTS)
 
-.PHONY: build test $(VM_TESTS)
+.PHONY: build test vm-all $(VM_TESTS)
 build:
 	$(MAKE) -C $(SRVROS) -f Makefile -f $(CURDIR)/packages/postcard/build.mk \
 		build/srvrapprepo/postcard.elf build/examples/hello-bundle/hello.elf build/tools/srvapp-host build/tools/srvpkg-host
@@ -16,7 +16,16 @@ build:
 test: build
 	$(PYTHON) -m unittest discover -s tests -v
 
-$(VM_TESTS): build
+# Build the matched image once. Run the guests in a single recipe so -j
+# can accelerate compilation without starting concurrent VM harnesses.
+$(VM_TESTS) vm-all: build
 	$(MAKE) -C $(SRVROS) -f Makefile -f $(CURDIR)/tests/crash.mk all build/srvros.exfat \
-		$(if $(filter $(CRASH_TESTS),$@),build/srvrapprepo/crash.elf)
-	$(PYTHON) vm_smoke.py $(patsubst vm-%,--%,$(filter vm-%,$@))
+		$(if $(filter $(CRASH_TESTS) vm-all,$@),build/srvrapprepo/crash.elf)
+	@set -e; for scenario in $(if $(filter vm-all,$@),$(VM_TESTS),$@); do \
+		echo "Running $$scenario"; \
+		if [ "$$scenario" = vm ]; then \
+			$(PYTHON) vm_smoke.py; \
+		else \
+			$(PYTHON) vm_smoke.py "--$${scenario#vm-}"; \
+		fi; \
+	done
