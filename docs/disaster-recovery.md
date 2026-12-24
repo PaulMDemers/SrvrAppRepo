@@ -1078,6 +1078,105 @@ Archived changes remain usable for this history check after the 24-hour
 application window. Omit the option for the first online authority handoff
 or when its previous approval already used the current recovery pin.
 
+### Distribute recovery key changes across hosts
+
+Use this optional worker to deliver the [signed changes above](#rotate-or-revoke-an-offline-recovery-key)
+to each sender and receiver. An independent offline approver verifies the
+intended successor and signs the complete ordered history. Planned rotation
+also requires signatures from both recovery keys. The approver can revoke a
+key, but cannot activate an emergency replacement on its own.
+
+**Set up once per channel and deployment.** Upgrade all workers. Confirm
+the same current recovery pin and distribution stream on each enrolled
+endpoint. On a separate offline host set `OLD` to that pin, `STREAM` to
+the stream identifier and `channel` to `receipts` or `status`. Use distinct
+private directories for the approver key and authoritative history.
+
+```sh
+mkdir -m 700 "$history"
+.venv/bin/python backup_recovery_feed.py keygen "$approver_keys"
+.venv/bin/python backup_recovery_feed.py init "$channel" "$history" \
+    --key-dir "$approver_keys" --stream "$STREAM" --recovery-key "$OLD"
+```
+
+Preserve the history across updates. After each publication, transfer
+only `receipts-recovery.signed.json` or `status-recovery.signed.json` to
+the exchange. Replace the served file atomically. Keep all private keys
+off the exchange. Retain the signed request and endorsement files
+separately for future online authority changes.
+
+**Enroll each endpoint.** Provision `APPROVER` and `DIGEST` independently
+from the publication output fields `approver` and `digest`. Use the latest
+file and its matching digest. A late joiner must already trust the current
+recovery key. Use the endpoint's existing trust directory and the full
+HTTPS URL of the recovery file.
+
+```sh
+.venv/bin/python backup_recovery_feed.py enroll "$channel" "$trust" \
+    --approver-key "$APPROVER" --digest "$DIGEST" --url "$URL"
+.venv/bin/python backup_recovery_feed.py sync "$channel" "$trust" \
+    --url "$URL" --every-minutes 2
+```
+
+Run the second command under supervision. Use `--ca-file FILE` for a
+private CA or replace `--url "$URL"` with `--inbox DIR` for an owner-only
+private mount. Omit the interval for a single pass. Continue running the
+ordinary transfer policy sync worker separately.
+
+**Publish a planned rotation.** Pause online authority handoffs. Create
+the request and endorsement on the two offline hosts as described above.
+On the independent approver host verify the successor pin `NEXT`, current
+online authority pin `AUTHORITY` and stream against trusted records. Use
+the endorsed change file outside the key and history directories.
+
+```sh
+.venv/bin/python backup_recovery_feed.py change "$channel" "$history" \
+    --key-dir "$approver_keys" --stream "$STREAM" --authority-key "$AUTHORITY" \
+    --next-key "$NEXT" --change "$change"
+```
+
+Publish the updated file to the exchange. Followers check the full history,
+both signatures and the 24-hour request window. A successful poll can
+apply several missed rotations in order.
+
+**Revoke a suspect pin.** On the approver host run the command below and
+immediately publish the updated file. Use local `backup_recovery.py revoke`
+for urgent containment while waiting for delivery. Isolate unreachable hosts.
+
+```sh
+.venv/bin/python backup_recovery_feed.py revoke "$channel" "$history" \
+    --key-dir "$approver_keys" --stream "$STREAM" --recovery-key "$OLD"
+```
+
+For an active key, revocation blocks new authority handoffs. Normal online
+policy renewal can continue. If the online authority is also suspect, block
+it separately. Create a fresh emergency request with `--emergency` as
+described above. Publish it with the same `change` command using the
+emergency request as `"$change"`. The worker applies the revocation and
+reports `confirmation-required`. Independently verify `NEXT` on each host
+and confirm with a one-shot sync.
+
+```sh
+.venv/bin/python backup_recovery_feed.py sync "$channel" "$trust" \
+    --url "$URL" --confirm-next-key "$NEXT"
+```
+
+**Check delivery.** Compare each worker's JSON `digest` with the approver's
+latest publication digest. Both `seen` and `applied` must equal the published
+`events` count. Confirm the expected `recovery_key` and withdrawal history
+with `backup_trust.py show` before resuming authority handoffs. This feed
+changes only on publication. An unchanged poll alone cannot establish that
+the exchange has delivered the latest revocation.
+
+An expired request or pending confirmation pauses new authority handoffs.
+For `expired`, verify the outstanding changes independently, reissue a
+fresh request for the same pair, and use the local recovery procedure on
+the affected host. Sync again to record progress. Investigate conflicting
+histories and failed polls before continuing. Never truncate or restart
+the feed. This implementation supports up to 256 events and 512 KiB per
+feed. Replacing the approver or migrating a full history requires
+independent provisioning.
+
 ## Restore and cut over
 
 1. Stop publishing and isolate the original writer, including every

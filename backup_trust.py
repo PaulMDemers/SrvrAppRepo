@@ -83,6 +83,12 @@ def recovery_keys(policy):
         require("recovery_pending" not in policy, "conflicting recovery state")
     elif pins or "recovery_pending" in policy:
         require(policy.get("recovery_pending") in revoked, "missing recovery revocation")
+    if "recovery_feed" in policy:
+        feed = policy["recovery_feed"]
+        require(pins and isinstance(feed, dict) and is_key(feed.get("approver")) and is_key(feed.get("digest"))
+                and type(feed.get("seen")) is int and type(feed.get("applied")) is int
+                and 0 <= feed["applied"] <= feed["seen"], "invalid recovery distribution state")
+        pins.append(feed["approver"])
     require(all(is_key(k) for k in pins) and len(set(pins)) == len(pins), "invalid recovery history")
     return set(pins)
 
