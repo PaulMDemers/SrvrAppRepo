@@ -67,6 +67,8 @@ def key_history(policy):
 def distribution_current(policy):
     if "distribution" not in policy:
         return True
+    if policy["distribution"].get("blocked"):
+        return False
     age = datetime.now(timezone.utc) - records.timestamp(policy["distribution"]["issued_at"])
     return timedelta(0) <= age < MAX_POLICY_AGE
 
@@ -90,6 +92,15 @@ def load(directory, channel, endpoint=None):
                 and is_key(feed.get("stream")) and is_key(feed.get("digest"))
                 and type(feed.get("revision")) is int and feed["revision"] > 0, "invalid distribution state")
         records.timestamp(feed.get("issued_at"))
+        history = feed.get("former", [])
+        require(isinstance(history, list) and all(is_key(k) for k in history)
+                and len(set(history)) == len(history) and feed["authority"] not in history
+                and not keys.intersection(history) and type(feed.get("blocked", False)) is bool
+                and (not history or is_key(feed.get("handoff"))), "invalid authority history")
+        if "recovery_key" in policy:
+            recovery = policy["recovery_key"]
+            require(is_key(recovery) and recovery not in keys and recovery not in history
+                    and recovery != feed["authority"], "invalid recovery key")
     checkpoint = policy.get("checkpoint")
     if checkpoint is not None:
         require(isinstance(checkpoint, dict) and is_key(checkpoint.get("digest"))

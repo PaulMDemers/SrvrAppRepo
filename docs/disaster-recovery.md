@@ -878,8 +878,8 @@ Run a one-shot sync on reachable hosts and confirm the revocation. Use
 local `backup_trust.py revoke` for immediate containment, including on
 isolated hosts. Sync preserves local revocations. Follow the emergency
 investigation procedure above before staging and activating a fresh key.
-For an authority compromise, isolate the stream and stop the workers.
-Authority replacement requires independent provisioning.
+For an authority compromise, isolate the stream, stop the workers and
+[block the authority](#replace-a-distribution-signing-authority) on each host.
 
 **Outages.** Revocation takes effect on each host at successful sync.
 An isolated host can continue using its cached policy until one hour
@@ -887,6 +887,106 @@ after the signed issue time. An expired or future policy blocks signing,
 receiving and live verification, including recovery and health checks.
 Restore clock synchronization, renewal and delivery, then confirm a fresh
 revision. Keep the policy and ordering records intact throughout recovery.
+
+### Replace a distribution signing authority
+
+This procedure changes the online key that signs the public key list.
+It is independent of repository root keys, backup encryption identities
+and the keys used for receipt and status delivery. Repeat it separately
+for `receipts` and `status`. Upgrade the authority and every follower
+before the first handoff. Older workers cannot verify the new format.
+
+**Prepare before an incident.** Generate a separate recovery key on
+an offline host. Keep its private directory offline with a protected
+backup. Confirm the public pin independently on every sender and receiver.
+
+```sh
+.venv/bin/python backup_authority.py keygen "$offline_keys"
+```
+
+On each enrolled host set `OLD` to the current distribution authority's
+public pin, `RECOVERY` to the offline public pin and `trust` to that
+endpoint's existing trust directory. Pin once.
+
+```sh
+.venv/bin/python backup_authority.py pin "$channel" "$trust" \
+    --authority-key "$OLD" --recovery-key "$RECOVERY"
+.venv/bin/python backup_trust.py show "$channel" "$trust"
+```
+
+Keep independent copies of each signed policy file and its verified
+`distribution.stream`, `distribution.digest`, `distribution.revision`
+and authority pin. The digest identifies the canonical signed JSON
+object. Use the value from `show` or the distribution command output.
+Save a new verified copy after each authority change. Protect the last
+known good copy from automatic replacement.
+
+**Planned rotation.** Renew once, pause the old renewal worker and
+all policy changes, then confirm the same revision and digest on the
+followers. Complete the handoff within the policy's one-hour lifetime.
+Generate a new online key on the replacement host with
+`.venv/bin/python backup_distribution.py keygen "$new_keys"`. Independently
+verify its public pin as `NEXT`. Copy the signed policy into a private
+directory on each of the offline and replacement hosts, retaining its
+original filename. Keep the approval file outside the policy and key
+directories.
+
+On the offline host use `STREAM` and `DIGEST` from your trusted record.
+Verify the channel, old and new pins, stream and revision before issuing
+one approval. Retain a record of it and avoid competing approvals.
+
+```sh
+.venv/bin/python backup_authority.py approve "$channel" "$copy" \
+    --key-dir "$offline_keys" --authority-key "$OLD" --next-key "$NEXT" \
+    --stream "$STREAM" --digest "$DIGEST" --approval "$approval"
+```
+
+Transfer only the approval file to the replacement host. Use owner-only
+files (0600) and directories (0700). On that host `policies` must
+contain the exact approved copy. Install and resume renewal.
+
+```sh
+.venv/bin/python backup_authority.py install "$channel" "$policies" \
+    --key-dir "$new_keys" --recovery-key "$RECOVERY" --approval "$approval"
+.venv/bin/python backup_distribution.py renew "$channel" "$policies" \
+    --key-dir "$new_keys" --every-minutes 15
+```
+
+Serve the new signed policy at the established exchange. Normal
+`backup_distribution.py sync` checks the offline approval, authority
+history, revision and successor signature before changing the local pin.
+Renewals carry the approval so an offline follower can catch up. Confirm
+the new authority, current policy and expected transfer pins on every host.
+Retire the old online private key under your key custody procedure.
+
+**Emergency recovery.** Stop affected jobs, isolate the old signer and
+block it on every reachable follower before attempting replacement.
+
+```sh
+.venv/bin/python backup_authority.py block "$channel" "$trust" --authority-key "$OLD"
+```
+
+Blocking is local and persistent. It stops signing and verification
+with cached policy and rejects normal renewals and planned rotations.
+Isolate unreachable hosts until you can check their state. Preserve
+evidence and investigate accepted transfers separately.
+
+Use a clean replacement host, a fresh online key and an independently
+verified policy copy for this authority. The copy may have expired.
+Record the highest revision observed across the authority, followers
+and independent records as `HIGH`. Run the offline approval command
+above with **`--recover-through "$HIGH"`**. Install as above. The first
+replacement policy starts at `HIGH + 1`. A follower with a newer or
+conflicting history rejects the transition. Investigate any discrepancy
+before continuing.
+
+Recovery revokes the snapshot's active and staged transfer keys. Hosts
+also revoke locally accepted live keys absent from the recovered copy.
+After synchronizing, stage and activate fresh transfer keys, deliver
+new packets and verify the restore drill and publisher health. Preserve
+ordering checkpoints and local revocations. If the offline recovery
+key or verified policy history is unavailable, stop and arrange
+independent trust provisioning. The exchange cannot reset a recovery pin.
 
 ## Restore and cut over
 
