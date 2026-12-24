@@ -567,6 +567,33 @@ check the restored publisher and remove the test copy. Both commands
 report expired metadata. Add `--require-fresh` to fail on expiry. Neither
 command publishes new metadata or switches a channel.
 
+### Schedule backups and monitor restore drills
+
+Use [the backup scheduler](docs/disaster-recovery.md#schedule-capture-and-retention)
+to take a verified snapshot and rehearse a restore on a separate schedule
+from release renewal. The job retains all snapshots by default and reports
+retirement candidates after each successful drill. No service is installed.
+
+Point the read-only check and the monitored renewal worker at the same
+private receipt directory used by the scheduler. For daily backups with
+six hours of slack, use
+
+```sh
+base=build/reference/profile
+records=/secure/receipts/profile
+.venv/bin/python release.py --base "$base" health --backup-records "$records" \
+    --max-backup-age-hours 30 --max-drill-age-hours 30
+.venv/bin/python release.py --base "$base" renew-due --monitor --every-minutes 60 \
+    --backup-records "$records"
+```
+
+The two age limits default to 30 hours. The health report includes the ages
+of the latest verified capture and successful drill separately. A failed
+drill raises an alert immediately, even if the previous drill is still
+recent. Keep `--backup-records` on each monitored invocation for alert
+deduplication and recovery reporting. Health reads receipts without
+opening the backup volume. Use a drill to test actual recoverability.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a
