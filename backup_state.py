@@ -9,6 +9,7 @@ import tempfile
 from release_monitor import alert, private_path
 
 STATE = "backup-status.json"
+MAINTENANCE = "replica-maintenance.json"
 SNAPSHOT = re.compile(r"snapshot-[0-9]{8}T[0-9]{12}Z")
 RECIPIENT = re.compile(r"age1[02-9ac-hj-np-z]{58}")
 FAILURES = {"backup": "backup-failed", "drill": "restore-drill-failed", "retention": "backup-retention-failed",
@@ -76,6 +77,48 @@ def replica_receipt(path):
     return item
 
 
+def maintenance(directory, publisher, replica):
+    item = read(directory / MAINTENANCE)
+    if item is None:
+        return None
+    if (item.get("publisher_sha256") != publisher or not replica.get("target")
+            or any(item.get(k) != replica[k] for k in ("target", "recipient"))
+            or "failure" not in item or item["failure"] not in (None, "verification", "retention")
+            or type(item.get("interval_hours")) is not int or not 1 <= item["interval_hours"] <= 87600
+            or not isinstance(item.get("active"), list)
+            or any(not isinstance(name, str) or not SNAPSHOT.fullmatch(name) for name in item["active"])):
+        raise ValueError("invalid replica maintenance record")
+    timestamp(item.get("attempted_at"))
+    if item.get("verified_at") is not None:
+        timestamp(item["verified_at"])
+        if (not item["active"] or type(item.get("verified_count")) is not int
+                or item["verified_count"] < len(item["active"])):
+            raise ValueError("invalid replica verification count")
+    elif not item.get("failure"):
+        raise ValueError("missing replica verification time")
+    return item
+
+
+def maintenance_health(directory, now, report, replica):
+    job = maintenance(directory, report["publisher_sha256"], replica)
+    if job is None:
+        return
+    summary, alerts = report["backup"], report["alerts"]
+    if job["failure"]:
+        alerts.append(alert("replica-" + job["failure"] + "-failed", "backup"))
+    clock_ahead = timestamp(job["attempted_at"]) > now
+    if job.get("verified_at"):
+        age = now - timestamp(job["verified_at"])
+        summary["replica_verification_age_seconds"] = int(age.total_seconds())
+        summary["replicas_checked"] = job["verified_count"]
+        summary["replicas_retained"] = len(job["active"])
+        clock_ahead |= age < timedelta(0)
+        if age > timedelta(hours=job["interval_hours"] + 6):
+            alerts.append(alert("replica-verification-stale", "backup"))
+    if clock_ahead:
+        alerts.append(alert("replica-verification-clock-ahead", "backup"))
+
+
 def load(records, publisher):
     if not private_path(records, directory=True):
         return None
@@ -128,6 +171,7 @@ def health(records, now, report, max_backup_hours, max_drill_hours):
         replica = state.get("replication")
         if replica:
             summary["replica_id"] = replica.get("latest")
+            maintenance_health(records, now, report, replica)
             if replica.get("latest") == current["id"]:
                 copy = replica_receipt(records / ("replica-" + current["id"] + ".json"))
                 if (any(copy[k] != saved[k] for k in ("id", "publisher_sha256", "sha256", "reserved_generation"))

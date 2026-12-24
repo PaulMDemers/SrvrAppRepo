@@ -282,7 +282,7 @@ Keep each verified `replica-SNAPSHOT_ID.json` from the records directory
 off-host, independently of the replica. Preserve the deployment record and
 generation floors alongside it. An unverified receipt cannot authorize a
 restore. Local pruning leaves remote copies and their receipts intact.
-Plan separate off-site capacity and retention.
+Plan capacity for both the local and off-site retention periods.
 
 With `health --backup-records`, check `replica_id` against `backup_id`.
 The `backup-replication-pending` warning means a transfer is outstanding.
@@ -292,6 +292,80 @@ its recorded digest and catches up drilled snapshots missed during an
 outage. A missing or changed copy detected during pre-prune verification
 raises `backup-retention-failed`. Preserve conflicting files and investigate
 before retrying. Never adopt a remote digest as the trusted receipt.
+
+### Verify and retain off-site backups
+
+After the first successful replication, run a separate job on the host
+with the trusted records. Use the same mounted directory and records path
+as the backup scheduler. Start with an immediate, non-deleting pass.
+
+```sh
+.venv/bin/python backup_maintenance.py "$replica" --records "$records" --force
+```
+
+A full verification reads each ciphertext and compares its size and SHA256
+with the independently stored receipt. It checks the publisher, recipient,
+target marker and snapshot IDs. A missing receipt, unexpected snapshot,
+changed file, broken link or incomplete transfer stops the pass. Reserve
+`snapshot-*.tar.age` names for this series. Unrelated files are left alone.
+The job requires no age identity. Keep rehearsing decryption separately on
+the recovery host.
+
+Use a timer to call the one-shot command hourly without `--force`, or
+start foreground polling as follows.
+
+```sh
+.venv/bin/python backup_maintenance.py "$replica" --records "$records" \
+    --interval-hours 168 --every-minutes 60
+```
+
+The first pass runs immediately. The default interval between successful
+passes is one week. The job reads `replica-maintenance.json` on restart,
+reports `not-due` between passes and retries failed checks at the next poll.
+Changing the interval starts a fresh pass. Schedule scans away from captures.
+Both jobs lock the receipt directory for the duration of a pass. A conflict
+returns an error and foreground jobs retry. Allow time and bandwidth to read
+the entire off-site inventory.
+
+Review the JSON fields `verified_count`, `verified_bytes`, `candidates` and
+`removed`. The default preview keeps at least the newest 30 and all snapshots
+younger than 720 hours, measured from capture time. Adjust `--keep` and
+`--min-age-hours` independently of local retention. Supply every
+`--pin SNAPSHOT_ID` on each invocation. For example, after reviewing a
+preview with the same settings, enable removal with
+
+```sh
+.venv/bin/python backup_maintenance.py "$replica" --records "$records" \
+    --keep 60 --min-age-hours 1440 --every-minutes 60 --prune
+```
+
+Only this job's `--prune` can retire remote ciphertext. It can act on its
+first due pass. A local snapshot or receipt protects the corresponding
+replica. Older receipts that lack release history are verified and kept.
+A replacement must cover the publisher history, roots, stores and active
+channel generations of each candidate. Removal requires a healthy current
+capture, drill and transfer. The job checks the full inventory before
+removing any eligible object and archives each retired receipt as
+`retired-replica-SNAPSHOT_ID.json`. Keep independent storage protections
+and off-host audit records.
+
+Use `release.py health --backup-records` with the same records path. After
+the first recorded attempt, health reports verification and retention
+failures. Successful passes provide the ages and counts in
+`replica_verification_age_seconds`, `replicas_checked` and `replicas_retained`.
+A check more than six hours past its interval raises
+`replica-verification-stale`. Monitor job exit status and JSON output for
+startup, lock and record-writing failures as well.
+
+On `replica-verification-failed` or `replica-retention-failed`, pause
+pruning, inspect the job error and compare the mount and protected records
+with independent copies. A `retiring-replica-*.json` receipt means removal
+was interrupted. Stop both jobs. If the original object remains, verify it
+against the pending receipt before moving the receipt back to its active
+name. If removal was authorized and completed, confirm the retained copies
+and archive the pending receipt under its retired name. Preserve evidence
+and investigate any ambiguity. Run a fresh preview with `--force` and
+confirm health before re-enabling removal.
 
 ### Recover from an encrypted replica
 
