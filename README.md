@@ -272,6 +272,8 @@ time for verification and retries. The worker runs immediately, waits after
 each pass and retries failed channels on the next pass. Stop it with Ctrl+C.
 No scheduler is installed by the build. Collection is off unless you
 [enable it explicitly](#schedule-collection-with-the-renewal-worker).
+Use [repository monitoring](#monitor-repository-health) to keep a private
+history of passes and receive local alerts.
 
 - `unconfigured` means the link is absent. There is no implicit promotion.
 - `fresh` means the signed metadata lasts beyond the window. This quick
@@ -416,8 +418,8 @@ flags and include `--gc` only on invocations that should collect.
 
 With collection enabled, each JSON result includes a `gc` entry.
 `preview` and `applied` include the standalone collection report.
-`skipped` gives the reason (`not-due`, `no-active-channels` or
-`renewal-error`). A collection `error` leaves completed renewals in place.
+`skipped` gives the reason (`not-due`, `no-active-channels`,
+`channel-missing` or `renewal-error`). A collection `error` leaves completed renewals in place.
 A one-shot run exits 1 on renewal or collection errors. A foreground
 worker retries failed work on the next pass. Budget time for the full
 store scan as the worker waits until collection finishes before sleeping.
@@ -484,6 +486,72 @@ can also report `storage_warnings` directly. Watch for these statuses.
 Storage pressure never enables deletion or relaxes retention. If a renewal
 fails for lack of space, scheduled collection skips that pass. Review
 `gc` manually, free space or adjust the policy, then retry the renewal.
+
+### Monitor repository health
+
+Run a read-only check against the publisher's local release store. For a
+new reference mirror the only expected channel is development.
+
+```sh
+base=build/reference/profile
+.venv/bin/python release.py --base "$base" health --require-channel development
+.venv/bin/python release.py --base "$base" health --full
+```
+
+The JSON report covers each active channel's signed metadata, generation,
+earliest expiry, current root and storage usage. The quick check compares
+archive names with the signed index. Add `--full` to read the archives and verify their
+hashes, package signatures and dependencies. Use the separate
+[HTTPS audit](docs/release-audit.md) to check what clients receive.
+
+Repeat `--require-channel NAME` for channels that must remain available.
+Unconfigured channels are otherwise optional. A store with no active
+channel fails the check. An absent required channel also stops scheduled
+collection on that pass. Warnings start eight hours before the earliest
+active metadata expiry and 30 days before root expiry. Override these
+with `--warn-hours` and `--root-warn-days`. A channel on an older root
+gets a `root-behind` warning. Review and promote the intended root change.
+
+For a monitored hourly worker, run
+
+```sh
+.venv/bin/python release.py --base "$base" renew-due --every-minutes 60 \
+    --monitor --require-channel development --warn-hours 10
+```
+
+This still renews due releases. Monitoring adds a quick health check
+after each pass, including any separately enabled collection. It writes
+one JSON result to stdout per pass and emits JSON alert transitions on
+stderr. A condition produces an `opened` event, a `changed` event when its
+severity changes and a `resolved` event on recovery. Repeated conditions
+stay in the health report without generating repeated notifications.
+After a collection failure, skipping collection leaves the alert open
+until a monitored collection or preview succeeds.
+
+Each store keeps a private `.monitor/` directory. Run the worker as the
+same publisher account and keep this directory outside the served tree.
+
+- `events.jsonl` records UTC timestamps, schema version, scope, duration,
+  channel and collection outcomes, storage usage, active alerts and
+  transitions. It rotates at 1 MiB and keeps one previous file. A partial
+  trailing record also causes rotation on the next pass.
+- `latest.json` is replaced after logging a pass. It preserves the last
+  heartbeat and alert state across restarts. A log failure raises
+  `monitor-write-failed`. Check permissions and free space before retrying.
+
+Use an independent check to detect a stopped worker. Set the maximum age
+above the interval plus time for a pass. For example, allow 90 minutes
+for the hourly worker.
+
+```sh
+.venv/bin/python release.py --base "$base" health --require-channel development \
+    --max-worker-age-minutes 90
+```
+
+This also detects missing, invalid or future-dated heartbeats and reports
+the last failed monitored pass. Health and one-shot monitoring exit 1 for
+errors and 0 for healthy or warning-only results. The foreground worker
+keeps retrying. Alerting is local. No remote notifications are sent.
 
 ### Development certificates
 
