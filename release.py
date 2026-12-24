@@ -16,9 +16,15 @@ import tempfile
 import time
 
 import mirror_check
+import release_storage as storage
 import repo
 
 CHANNELS = ("development", "testing", "stable")
+DEFAULT_KEEP = 3
+DEFAULT_GRACE_HOURS = 24
+DEFAULT_GC_MINUTES = 24 * 60
+NS_PER_MINUTE = 60 * 1_000_000_000
+RELEASE_ERRORS = (OSError, ValueError, repo.RepositoryError, subprocess.CalledProcessError)
 
 
 def require(condition, message):
@@ -105,12 +111,13 @@ def locked_store(base, store, action):
     require(store != base and not any(store.is_relative_to((base / name).resolve())
                                       for name in ("private", "public")), "choose a separate release store")
     state = base / "private"
-    if action == "gc":
+    read_only = action in ("gc", "storage")
+    if read_only:
         require(store.is_dir() and not (store / ".lock").is_symlink() and (store / ".lock").is_file(),
                 "expected an initialized release store")
     else:
         store.mkdir(parents=True, exist_ok=True)
-    mode = "rb" if action == "gc" else "a"
+    mode = "rb" if read_only else "a"
     with (state / "publish.lock").open("rb") as publisher, (store / ".lock").open(mode) as lock:
         # Both renewal and promotion can allocate a signed generation.
         writing = action in ("renew", "promote")
@@ -126,7 +133,8 @@ def locked_store(base, store, action):
             require(pin.is_file() and not pin.is_symlink() and json.loads(pin.read_bytes()) == identity,
                     "release store belongs to a different mirror")
         else:
-            require(action == "stage" and not any(store.glob("generation-*")),
+            require(action in ("stage", "storage-config") and not any(store.glob("generation-*"))
+                    and not any(store.glob(".gc-*")),
                     "release store has no publisher identity")
         yield catalog, identity
 
@@ -173,6 +181,8 @@ def reissue(base, store, link, previous, publisher, source, targets, minimum_hou
     directory = store / f"generation-{version}"
     require(not directory.exists() and not directory.is_symlink(), "reserved generation already exists")
     pool = store / f'generation-{source["version"]}' / "public/pool"
+    budget = storage.Budget(store, publisher)
+    budget.check(item.length for item in targets.values())
     with tempfile.TemporaryDirectory(dir=store) as tmp:
         candidate = Path(tmp) / "candidate"
         tree = candidate / "public"
@@ -181,15 +191,17 @@ def reissue(base, store, link, previous, publisher, source, targets, minimum_hou
         (tree / "pool").mkdir()
         repo.check_packages(state, pool, targets, scope=source.get("scope", "profile"),
                             destination=tree / "pool")
-        for step in range(1, current):
-            root = repo.role_directory(state, step) / "root.json"
-            (metadata / f"{step}.root.json").write_bytes(root.read_bytes())
+        documents = [(f"{step}.root", (repo.role_directory(state, step) / "root.json").read_bytes())
+                     for step in range(1, current)]
         keys = repo.role_directory(state, current)
-        for name, data in repo.sign_metadata(keys, version, targets, None, source.get("delegated")):
+        documents.extend(repo.sign_metadata(keys, version, targets, None, source.get("delegated")))
+        snapshot = json.dumps(dict(source, version=version), sort_keys=True).encode()
+        budget.check([len(snapshot), *(len(data) for _, data in documents)])
+        for name, data in documents:
             (metadata / (name + ".json")).write_bytes(data)
-        snapshot = dict(source, version=version)
-        (candidate / "catalog.json").write_text(json.dumps(snapshot, sort_keys=True))
+        (candidate / "catalog.json").write_bytes(snapshot)
         result = checked_release(base, candidate, version, minimum_hours)
+        budget.finish(candidate, result)
         # An interruption may skip a version but must never reuse one that
         # was visible, including in another store sharing this publisher.
         repo.replace(state / "catalog.json", json.dumps(dict(publisher, reserved_version=version)).encode())
@@ -266,6 +278,13 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0,
             generation = catalog["version"]
         directory = store / f"generation-{generation}"
         if action == "stage" and not directory.exists() and not directory.is_symlink():
+            budget = storage.Budget(store, publisher)
+            snapshot = json.dumps(catalog, sort_keys=True).encode()
+            if budget.cap or budget.reserve:
+                docs = mirror_check.read_metadata(base / "public/metadata", catalog.get("root_version", 1),
+                                                  "delegated" in catalog)
+                budget.check([len(snapshot), *(len(data) for data in docs.values()),
+                              *(item["info"]["length"] for item in catalog["packages"].values())])
             with tempfile.TemporaryDirectory(dir=store) as tmp:
                 candidate = Path(tmp) / "candidate"
                 candidate.mkdir()
@@ -273,8 +292,9 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0,
                 tree.mkdir()
                 with redirect_stdout(sys.stderr):
                     repo.check(base, tree)
-                (candidate / "catalog.json").write_text(json.dumps(catalog, sort_keys=True))
+                (candidate / "catalog.json").write_bytes(snapshot)
                 report = checked_release(base, candidate, generation, minimum_hours)
+                budget.finish(candidate, report)
                 if not pin.exists():
                     repo.replace(pin, json.dumps(identity, sort_keys=True).encode())
                 candidate.rename(directory)
@@ -305,7 +325,7 @@ def renew_due(base, store, within_hours=8):
     for channel in CHANNELS:
         try:
             results[channel] = release(base, store, "renew", channel=channel, within_hours=within_hours)
-        except (OSError, ValueError, repo.RepositoryError, subprocess.CalledProcessError) as error:
+        except RELEASE_ERRORS as error:
             results[channel] = dict(channel=channel, status="error", error=str(error))
     return results
 
@@ -383,35 +403,31 @@ def remove_generation(path, trash, files, directories):
     trash.rmdir()
 
 
-def collect(base, store, *, keep=3, grace_hours=24, pins=(), apply=False):
-    """Preview or apply retention to one locked release store."""
+def validate_retention(keep, grace_hours, pins):
     require(type(keep) is int and keep >= 0, "expected a nonnegative inactive generation count")
     require(type(grace_hours) is int and 0 <= grace_hours <= 87600, "expected 0 to 87600 grace hours")
+    require(all(type(n) is int and 1 <= n <= 2147483647 for n in pins), "expected positive generation pins")
+
+
+def collect(base, store, *, keep=DEFAULT_KEEP, grace_hours=DEFAULT_GRACE_HOURS, pins=(), apply=False):
+    """Preview or apply retention to one locked release store."""
     require(type(apply) is bool, "expected an explicit boolean for apply")
     pins = tuple(pins)
+    validate_retention(keep, grace_hours, pins)
     base, store = base.resolve(), store.resolve()
     with locked_store(base, store, "gc") as (publisher, identity):
         ceiling = publisher.get("reserved_version", publisher["version"])
         active = {name: channel_generation(store / name) for name in CHANNELS}
-        releases, pending = {}, set()
+        releases, pending = storage.generations(store, ceiling)
         for path in store.iterdir():
             if path.name in CHANNELS:
                 continue
             require(not path.is_symlink(), f"unexpected release store link {path}")
-            if not path.name.startswith(("generation-", ".gc-")):
-                continue
-            match = re.fullmatch(r"generation-([1-9][0-9]*)|\.gc-([1-9][0-9]*)-[0-9a-f]{64}", path.name)
-            require(match, f"unmanaged generation name {path}")
-            number = int(match[1] or match[2])
-            require(number <= ceiling and number not in releases, f"conflicting or unreserved generation {number}")
-            releases[number] = path
-            if match[2]:
-                pending.add(number)
 
         available = releases.keys() - pending
         require(all(not n or n in available for n in active.values()), "dangling release channel")
         require(publisher["version"] not in pending, "current publisher generation pending deletion")
-        require(all(type(n) is int and n in available for n in pins), "unknown pinned generation")
+        require(all(n in available for n in pins), "unknown pinned generation")
         current = publisher["version"]
         inactive = available - set(active.values()) - {current}
         recent = set(sorted(inactive, reverse=True)[:keep])
@@ -446,12 +462,65 @@ def collect(base, store, *, keep=3, grace_hours=24, pins=(), apply=False):
                     bytes=total, removed=candidates if apply else [])
 
 
+def storage_report(base, store, *, details=False, changes=None, reset=False):
+    base, store = base.resolve(), store.resolve()
+    action = "storage-config" if changes is not None else "storage"
+    with locked_store(base, store, action) as (publisher, identity):
+        if changes is not None:
+            pin = store / ".identity"
+            if not pin.exists():
+                repo.replace(pin, json.dumps(identity, sort_keys=True).encode())
+            storage.configure(store, changes, reset)
+        policy = storage.load(store) or storage.DEFAULTS
+        active = {name: channel_generation(store / name) for name in CHANNELS}
+        return storage.report(store, publisher, active, policy, details=details)
+
+
+def renewal_worker(args, store, policy):
+    """Renew first. Only a successful collection starts the next interval."""
+    next_gc = None
+    while True:
+        results = renew_due(args.base, store, args.within_hours)
+        if args.gc:
+            statuses = {item["status"] for item in results.values()}
+            if "error" in statuses:
+                results["gc"] = dict(status="skipped", reason="renewal-error")
+            elif statuses == {"unconfigured"}:
+                results["gc"] = dict(status="skipped", reason="no-active-channels")
+            elif next_gc is not None and time.monotonic_ns() < next_gc:
+                results["gc"] = dict(status="skipped", reason="not-due")
+            else:
+                try:
+                    report = collect(args.base, store, apply=args.gc == "apply", **policy)
+                except RELEASE_ERRORS as error:
+                    results["gc"] = dict(status="error", error=str(error))
+                else:
+                    results["gc"] = dict(report, status="applied" if args.gc == "apply" else "preview")
+                    next_gc = time.monotonic_ns() + NS_PER_MINUTE * (args.gc_every_minutes or DEFAULT_GC_MINUTES)
+        # Sample after collection so the worker reports the remaining pressure.
+        if args.report_storage or (store / storage.CONFIG).exists() or (store / storage.CONFIG).is_symlink():
+            try:
+                results["storage"] = storage_report(args.base, store)
+            except RELEASE_ERRORS as error:
+                results["storage"] = dict(status="error", error=str(error))
+        print(json.dumps(results, sort_keys=True), flush=True)
+        if args.every_minutes is None:
+            return int(any(result["status"] in ("error", "limit") for result in results.values()))
+        time.sleep(60 * args.every_minutes)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=repo.HERE / "build")
     parser.add_argument("--store", type=Path, help="default BASE/releases")
     parser.add_argument("--min-hours", type=int, default=0, help="required remaining metadata lifetime")
     commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("storage", help="report release sizes, filesystem space and warnings")
+    config = commands.add_parser("storage-config", allow_abbrev=False, help="save storage policy for this store")
+    config.add_argument("--max-store-mib", type=int, help="cap total generation file bytes in MiB (0 disables)")
+    config.add_argument("--min-free-mib", type=int, help="reserve free filesystem space in MiB (0 disables)")
+    config.add_argument("--warn-free-mib", type=int, help="warn below this many MiB above the reserve (0 disables)")
+    config.add_argument("--reset", action="store_true", help="remove store-specific limits and reporting")
     commands.add_parser("stage", help="validate and copy the current generation")
     for action in ("check", "promote"):
         command = commands.add_parser(action)
@@ -462,22 +531,46 @@ def main():
                                  help="require this exact active source generation and re-sign its package set")
     renew = commands.add_parser("renew", help="refresh signed metadata without changing packages")
     renew.add_argument("channel", choices=CHANNELS)
-    due = commands.add_parser("renew-due", help="refresh near-expiry channels once for a scheduler")
+    due = commands.add_parser("renew-due", allow_abbrev=False, help="refresh near-expiry channels once or repeatedly")
     due.add_argument("--within-hours", type=int, default=8, metavar="HOURS")
     due.add_argument("--every-minutes", type=int, metavar="MINUTES",
                      help="keep running in the foreground and repeat after each pass")
+    due.add_argument("--report-storage", action="store_true", help="include storage usage even without a saved policy")
+    due.add_argument("--gc", choices=("preview", "apply"), help="opt in to collection after successful renewal checks")
+    due.add_argument("--gc-every-minutes", type=int, metavar="MINUTES",
+                     help=f"minimum interval between successful foreground collections (default {DEFAULT_GC_MINUTES})")
     gc = commands.add_parser("gc", help="preview collection of expired, inactive release generations")
-    gc.add_argument("--keep", type=int, default=3, help="retain this many newest inactive releases (default 3)")
-    gc.add_argument("--grace-hours", type=int, default=24, help="wait after signed timestamp expiry (default 24)")
-    gc.add_argument("--pin", type=int, action="append", default=[], help="protect a generation for this pass, repeatable")
+    for command in (gc, due):
+        command.add_argument("--keep", type=int, help=f"retain newest inactive releases (default {DEFAULT_KEEP})")
+        command.add_argument("--grace-hours", type=int,
+                             help=f"wait after signed timestamp expiry (default {DEFAULT_GRACE_HOURS})")
+        command.add_argument("--pin", type=int, action="append", help="protect a generation, repeatable")
     gc.add_argument("--apply", action="store_true", help="remove eligible generations and finish interrupted removals")
     args = parser.parse_args()
     store = args.store or args.base / "releases"
+    if args.action in ("storage", "storage-config"):
+        if args.min_hours:
+            parser.error("storage commands do not use --min-hours")
+        changes = None
+        if args.action == "storage-config":
+            changes = {key: vars(args)[key] for key in storage.DEFAULTS if vars(args)[key] is not None}
+            if bool(changes) == args.reset or any(n < 0 for n in changes.values()):
+                parser.error("choose nonnegative MiB settings or --reset")
+        result = storage_report(args.base, store, details=True, changes=changes, reset=getattr(args, "reset", False))
+        print(json.dumps(result, sort_keys=True))
+        return int(args.action == "storage" and result["status"] == "limit")
+    if args.action in ("gc", "renew-due"):
+        policy = dict(keep=DEFAULT_KEEP if args.keep is None else args.keep,
+                      grace_hours=DEFAULT_GRACE_HOURS if args.grace_hours is None else args.grace_hours,
+                      pins=args.pin or ())
+        try:
+            validate_retention(**policy)
+        except ValueError as error:
+            parser.error(str(error))
     if args.action == "gc":
         if args.min_hours:
             parser.error("use --grace-hours for gc")
-        result = collect(args.base, store, keep=args.keep, grace_hours=args.grace_hours,
-                         pins=args.pin, apply=args.apply)
+        result = collect(args.base, store, **policy, apply=args.apply)
         print(json.dumps(result, sort_keys=True))
         return
     if args.action == "renew-due":
@@ -485,12 +578,12 @@ def main():
             parser.error("use --within-hours 1..23 for renew-due")
         if args.every_minutes is not None and not 1 <= args.every_minutes < 60 * args.within_hours:
             parser.error("the interval must be positive and shorter than the renewal window")
-        while True:
-            results = renew_due(args.base, store, args.within_hours)
-            print(json.dumps(results, sort_keys=True), flush=True)
-            if args.every_minutes is None:
-                return int(any(result["status"] == "error" for result in results.values()))
-            time.sleep(60 * args.every_minutes)
+        if not args.gc and any(v is not None for v in (args.keep, args.grace_hours, args.pin, args.gc_every_minutes)):
+            parser.error("collection options require --gc preview or --gc apply")
+        if args.gc_every_minutes is not None:
+            if args.every_minutes is None or args.gc_every_minutes < args.every_minutes:
+                parser.error("--gc-every-minutes requires --every-minutes and must be at least that interval")
+        return renewal_worker(args, store, policy)
     result = release(args.base, store, args.action,
                      getattr(args, "generation", None), getattr(args, "channel", None), args.min_hours,
                      from_channel=getattr(args, "from_channel", None))
@@ -502,5 +595,5 @@ if __name__ == "__main__":
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
-    except (OSError, ValueError, repo.RepositoryError, subprocess.CalledProcessError) as error:
+    except RELEASE_ERRORS as error:
         sys.exit(f"release: {error}")
