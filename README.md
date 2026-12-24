@@ -1166,6 +1166,18 @@ root changes with `srvpkg system rotate-root VERSION`. Run
 `make vm-live-repository` for a complete test with a throwaway TLS CA,
 a signed root change and a rollback to a launchable app.
 
+### Review system packages on the desktop
+
+In an administrative desktop session, open **Packages** and select
+**System**. This option requires the boot policy and publisher pin.
+Use **Refresh**, select a package and choose **Review**. Inspect the
+list of shared changes before confirming. Choose **Profile** to
+return to personal packages.
+
+`make vm-system-browser` drives the desktop against a private mirror,
+cancels a review, installs and upgrades an app, verifies the system
+copy and checks that the profile stayed empty.
+
 ### Scheduled system upgrades
 
 After a successful `srvpkg system update`, an administrator can opt in.

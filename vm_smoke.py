@@ -177,6 +177,8 @@ srvpkg auto-update enable example.postcard --install-missing || exit 1
 srvpkg auto-clean plan || exit 1
 srvpkg auto-clean enable || exit 1
 """
+        if catalog == "system-browser":
+            setup = setup.split("srvpkg update ", 1)[0] + "srvpkg system update || exit 1\n"
         if catalog == "browser":
             setup = setup.replace("srvpkg auto-refresh enable", "srvpkg trust /fat/repo/publisher.hex Reference")
             setup += f"srvpkg --source extras update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1\n"
@@ -300,6 +302,12 @@ echo resume-ok
         else:
             verify += "srvpkg auto-refresh disable || exit 1\n"
         verify += "echo catalog-ok\n"
+        if catalog == "system-browser":
+            verify = PROFILE + """srvpkg system check || exit 1
+srvpkg list || exit 1
+srvapp run example.system-hello -- --check || exit 1
+echo system-browser-ok
+"""
         if catalog == "browser":
             verify = PROFILE + """srvpkg list || exit 1
 srvapp run example.hello -- --check || exit 1
@@ -351,7 +359,7 @@ def scheduled_refresh(timestamp, original, send):
     print("PASS: supervised CA retry, activation, six-hour schedule and disable without a profile")
 
 
-def package_browser(base, send):
+def package_browser(base, send, system=False):
     """Use real desktop search, keyboard focus and the public Packages UI."""
     from desktop_foundation_smoke import QMP
 
@@ -369,6 +377,7 @@ def package_browser(base, send):
     def shot(name):
         time.sleep(.5)
         path = repo.HERE / f"build/packages-{name}.ppm"
+        path.parent.mkdir(parents=True, exist_ok=True)
         qmp.call("screendump", {"filename": str(path)})
 
     def steps():
@@ -378,6 +387,34 @@ def package_browser(base, send):
         yield b"launcher opened"
         type_text("packages")
         qmp.key("ret")
+        if system:
+            yield b"browser system available"
+            time.sleep(.6)
+            qmp.key("tab", shift=True)
+            qmp.key("ret")
+            yield b"browser ready source=system generation=1 updates=0"
+            shot("system")
+            type_text("hello")
+            qmp.key("ret")
+            yield b"browser reviewed example.system-hello packages=1"
+            shot("system-review")
+            qmp.key("esc")
+            time.sleep(.4)
+            qmp.key("ret")
+            yield b"browser reviewed example.system-hello packages=1"
+            qmp.key("tab")
+            qmp.key("ret")
+            yield b"browser applied source=system generation=1 updates=0"
+            repo.publish(base, [repo.hello(base, 2)])
+            qmp.key("f5")
+            yield b"browser ready source=system generation=2 updates=1"
+            qmp.key("ret")
+            yield b"browser reviewed example.system-hello packages=1"
+            qmp.key("tab")
+            qmp.key("ret")
+            yield b"browser applied source=system generation=2 updates=0"
+            close()
+            return
         yield b"browser ready source=default generation=1 updates=0"
         shot("catalog")
         for name in ("extras", "default"):
@@ -417,6 +454,9 @@ def package_browser(base, send):
         qmp.key("tab")
         qmp.key("ret")
         yield b"browser applied source=default generation=2 updates=0"
+        close()
+
+    def close():
         time.sleep(.5)
         qmp.key("esc")
         time.sleep(.6)
@@ -440,11 +480,17 @@ def package_browser(base, send):
 
     try:
         send("run /fat/bin/deskd --profile=/fat/home/repo-test --apps-trace --scale=1",
-             b"browser applied source=default generation=2 updates=0", b"session: phase=empty",
+             b"browser applied source=system generation=2 updates=0" if system
+             else b"browser applied source=default generation=2 updates=0", b"session: phase=empty",
              drive=drive, timeout=360)
     finally:
         qmp.stream.close()
         qmp.sock.close()
+    if system:
+        send("run /fat/bin/sh /fat/repo/second.sh", b"Checked example.system-hello 1.0.0-2",
+             b"No installed profile packages.", b"Bundle resource: Hello from SrvrOS!", b"system-browser-ok")
+        print("PASS: system Packages review, cancel, install, upgrade and profile isolation")
+        return
     send("run /fat/bin/sh /fat/repo/second.sh", b"example.hello\t1.0.0-2",
          b"Bundle resource: Hello from SrvrOS!", b"browser-launch-ok")
     print("PASS: desktop Packages search, dependency review, cancellation, install, refresh, update and launch")
@@ -819,8 +865,8 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
                 print("PASS: system install, upgrade, rollback and shared launch with and without profiles")
                 return
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
-            if catalog == "browser":
-                return package_browser(base, send)
+            if catalog in ("browser", "system-browser"):
+                return package_browser(base, send, catalog == "system-browser")
             if catalog:
                 return catalog_refresh(base, send, catalog)
             if background:
@@ -879,6 +925,8 @@ if __name__ == "__main__":
     parser.add_argument("--auto-ca", action="store_true", help="activate two signed CA generations")
     parser.add_argument("--background-ca", action="store_true", help="check supervised refresh without a profile")
     desktop = parser.add_mutually_exclusive_group()
+    desktop.add_argument("--system-browser", dest="catalog", action="store_const", const="system-browser",
+                         help="review, install and upgrade shared packages through Packages")
     desktop.add_argument("--package-browser", dest="catalog", action="store_const", const="browser",
                          help="install and update an app from the graphical Packages window")
     desktop.add_argument("--catalog", action="store_const", const="refresh", help="check desktop catalog refresh")
@@ -914,7 +962,7 @@ if __name__ == "__main__":
         parser.error("desktop tests use a private CA and cannot be combined with system CA tests")
     with tempfile.TemporaryDirectory(prefix="srvr-repo-vm-") as tmp:
         base = Path(tmp)
-        repo.initialize(base, system=addons)
+        repo.initialize(base, system=addons or args.catalog == "system-browser")
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
         if args.live_repository or args.automatic_system:
@@ -923,6 +971,13 @@ if __name__ == "__main__":
             sys.exit(0)
         if args.live_system or args.power_recovery:
             live_system(base, args.power_recovery)
+            sys.exit(0)
+        if args.catalog == "system-browser":
+            repo.publish(base, [repo.hello(base, 1)])
+            with mirror(base) as origin:
+                iso = system_iso(base, None, live=True, source=repo.system_config(base, origin))
+                disk = disk_image(base, origin, True, False, args.catalog)
+                boot(base, disk, iso, catalog=args.catalog)
             sys.exit(0)
         if args.system_packages:
             repo.publish(base, [repo.hello(base, 1)])
