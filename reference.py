@@ -16,7 +16,7 @@ import release
 import repo
 
 
-def create(root):
+def create(root, *, system_origin="https://10.0.2.2:9443"):
     # Claim a new directory before generating keys. Never reuse a publisher
     # or try to repair or overwrite an interrupted key generation.
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -39,7 +39,7 @@ def create(root):
         files = {"ca.pem": private / "tls/ca.pem", "root.json": private / "root.json",
                  "publisher.hex": private / "publisher.hex"}
         if system:
-            files["srvpkg-system.conf"] = repo.system_config(base, "https://10.0.2.2:9443")
+            files["srvpkg-system.conf"] = repo.system_config(base, system_origin)
             files["srvpkg-system.pub"] = private / "publisher.hex"
         for name, source in files.items():
             shutil.copyfile(source, public / name)
