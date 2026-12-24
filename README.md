@@ -609,6 +609,23 @@ key. Rehearse decryption with `backup_replica.py drill` on the recovery
 host before enabling local pruning. Install `age` and `age-keygen` on the
 test host to run all of `tests.test_backup_replica`.
 
+### Verify and retain off-site backups
+
+After the first successful transfer, start a separate
+[replica maintenance job](docs/disaster-recovery.md#verify-and-retain-off-site-backups).
+This example checks once an hour whether the weekly verification is due.
+
+```sh
+.venv/bin/python backup_maintenance.py "$replica" --records "$records" --every-minutes 60
+```
+
+Each full pass hashes all managed ciphertext against private receipts.
+The job needs no recovery identity. It previews retirement by default.
+Only `backup_maintenance.py --prune` enables off-site deletion. It protects
+the newest 30 copies, snapshots under 30 days old, local copies, pins and
+legacy replicas without recorded release history. Health checks using
+`--backup-records` report failed or overdue verification after enrollment.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a

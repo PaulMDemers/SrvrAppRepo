@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import backup_maintenance as maintenance
 import backup_replica as replica
 import backup_schedule as schedule
 import backup_state
@@ -235,3 +236,20 @@ class ReplicaTest(unittest.TestCase):
         self.assertFalse(result["captured"])
         self.assertEqual(result["replica_id"], plain["backup"]["id"])
         self.assertFalse(self.alerts())
+
+    def test_offsite_verification_and_retirement_after_local_pruning(self):
+        first = self.run_due()["replica_id"]
+        self.now += timedelta(hours=1)
+        latest = self.run_due()["replica_id"]
+        self.assertFalse((self.local / first).exists())
+        opts = dict(keep=1, min_age_hours=0, force=True)
+        with patch.object(replica.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+            plan = maintenance.run(self.remote, self.records, **opts)
+            self.assertEqual(plan["candidates"], [first])
+            self.assertEqual(plan["verified_count"], 2)
+            result = maintenance.run(self.remote, self.records, prune=True, **opts)
+            self.assertEqual(result["removed"], [first])
+        self.assertFalse(self.alerts())
+        self.assertFalse((self.remote / (first + ".tar.age")).exists())
+        self.cli("drill", self.remote, "--receipt", self.receipt(latest),
+                 "--scratch", self.scratch, "--identity", self.identity)

@@ -20,6 +20,8 @@ from release import require
 from release_monitor import private_path
 
 MARKER = ".srvrapprepo-target"
+COVERAGE = ("bootstrap_root_sha256", "scope", "generation", "working_timestamp_sha256",
+            "root_version", "root_sha256", "stores")
 
 
 def target(folder, *, initialize=False):
@@ -111,7 +113,10 @@ def transfer(snapshot, item, folder, config, directory, scratch):
             encrypt(snapshot, config["recipient"], encrypted)
             require(backup.inventory(snapshot / "publisher")["sha256"] == item["sha256"],
                     "snapshot changed during encryption")
-            saved = dict(expected, encrypted_bytes=os.fstat(encrypted.fileno()).st_size,
+            # Keep the release history needed for safe off-site retirement
+            # after the corresponding local snapshot receipt has been retired.
+            saved = dict(expected, coverage={key: item[key] for key in COVERAGE},
+                         encrypted_bytes=os.fstat(encrypted.fileno()).st_size,
                          encrypted_sha256=hashlib.file_digest(encrypted, "sha256").hexdigest(), verified=False)
             # Persist the expected digest before exposing the object. After a crash
             # a retry can authenticate an existing object without overwriting it.
