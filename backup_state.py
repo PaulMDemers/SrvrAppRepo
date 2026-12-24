@@ -205,6 +205,12 @@ def offsite_status(path):
     job = read(path)
     if job is None:
         return None
+    return validate_offsite(job)
+
+
+def validate_offsite(job):
+    if not isinstance(job, dict) or job.get("schema") != 1:
+        raise ValueError("invalid off-site drill schema")
     if (not re.fullmatch("[0-9a-f]{64}", str(job.get("publisher_sha256")))
             or not re.fullmatch("[0-9a-f]{32}", str(job.get("target")))
             or job.get("status") not in ("running", "failed", "ok")
@@ -230,17 +236,30 @@ def offsite_status(path):
     return job
 
 
-def offsite_health(directory, path, now, report, max_hours):
+def check_offsite_binding(directory, publisher, job):
+    state = load(directory, publisher)
+    config = state.get("replication") if state else None
+    if (not config or not config.get("latest") or job["publisher_sha256"] != publisher
+            or job["target"] != config["target"]):
+        raise ValueError("off-site drill belongs to another series")
+    success = job.get("last_success")
+    if success:
+        name = success["id"]
+        receipt = replica_receipt(directory / ("replica-" + name + ".json"))
+        if (not config["first"] <= name <= config["latest"] or receipt["id"] != name
+                or receipt["publisher_sha256"] != publisher
+                or any(receipt[k] != config[k] for k in ("target", "recipient"))
+                or any(receipt[k] != success[k] for k in ("encrypted_sha256", "reserved_generation"))):
+            raise ValueError("off-site drill receipt mismatch")
+
+
+def offsite_health(directory, path, now, report, max_hours, *, verified_job=None):
     alerts = report["alerts"]
-    job = offsite_status(path)
+    job = offsite_status(path) if verified_job is None else verified_job
     if job is None:
         alerts.append(alert("offsite-drill-missing", "backup"))
         return
-    state = load(directory, report["publisher_sha256"])
-    config = state.get("replication") if state else None
-    if (not config or not config.get("latest") or job["publisher_sha256"] != report["publisher_sha256"]
-            or job["target"] != config["target"]):
-        raise ValueError("off-site drill belongs to another series")
+    check_offsite_binding(directory, report["publisher_sha256"], job)
     summary = report["offsite_drill"] = dict(status=job["status"], phase=job["phase"])
     elapsed = now - timestamp(job["attempted_at"])
     if job["status"] == "failed" or job.get("retrying"):
@@ -252,12 +271,6 @@ def offsite_health(directory, path, now, report, max_hours):
     success = job.get("last_success")
     if success:
         name = success["id"]
-        receipt = replica_receipt(directory / ("replica-" + name + ".json"))
-        if (not config["first"] <= name <= config["latest"] or receipt["id"] != name
-                or receipt["publisher_sha256"] != job["publisher_sha256"]
-                or any(receipt[k] != config[k] for k in ("target", "recipient"))
-                or any(receipt[k] != success[k] for k in ("encrypted_sha256", "reserved_generation"))):
-            raise ValueError("off-site drill receipt mismatch")
         age = now - timestamp(success["timestamp"])
         summary.update(id=name, age_seconds=int(age.total_seconds()), reserved_generation=success["reserved_generation"])
         if age > timedelta(hours=max_hours):

@@ -17,6 +17,7 @@ import backup_offsite_drill as drill
 import backup_replica
 import backup_schedule
 import backup_state as records
+import backup_status as transfer
 import release
 import repo
 
@@ -141,6 +142,42 @@ class OffsiteDrillTest(unittest.TestCase):
         self.assertEqual(self.run_due()["status"], "completed")
         self.health(monitor=True)
         self.assertEqual(self.events[0]["transition"], "resolved")
+
+    def test_signed_delivery_to_health_and_monitored_worker(self):
+        outbox, received, keys = [self.root / name for name in ("outbox", "received", "signer")]
+        for path in outbox, received:
+            path.mkdir(mode=0o700)
+        pin = transfer.keygen(keys)["public_key"]
+        self.path = received / transfer.PACKET
+        flags = ["--offsite-drill-key", pin]
+
+        def send():
+            transfer.publish(self.status, keys, outbox)
+            transfer.receive(self.fixture / "receipts", received, pin, inbox=outbox)
+
+        self.health(*flags, status=1)
+        self.assertEqual(self.alerts, {"offsite-status-missing"})
+        self.run_due()
+        send()
+        report = self.health(*flags)
+        self.assertEqual(report["offsite_drill"]["id"], self.name)
+        self.assertIn("offsite_status_age_seconds", report)
+        self.health("--offsite-drill-key", "0" * 64, status=1)
+        self.assertEqual(self.alerts, {"offsite-status-invalid"})
+        self.now += timedelta(hours=1)
+        self.run_due(key=self.wrong, force=True)
+        send()
+        self.health(*flags, monitor=True, status=1)
+        self.assertEqual(self.events[0]["transition"], "opened")
+        self.assertEqual(self.alerts, {"offsite-drill-failed"})
+        self.now += timedelta(hours=1)
+        self.run_due()
+        send()
+        self.health(*flags, monitor=True)
+        self.assertEqual(self.events[0]["transition"], "resolved")
+        records.save(self.path, records.offsite_status(self.status / records.OFFSITE_STATUS))
+        self.health(*flags, status=1)
+        self.assertEqual(self.alerts, {"offsite-status-invalid"})
 
     def test_interruption_and_concurrent_job(self):
         with patch.object(backup_replica, "recover", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
