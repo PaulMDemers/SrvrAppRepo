@@ -17,6 +17,7 @@ import time
 
 import backup_state
 import backup_status
+import backup_trust
 import mirror_check
 import release_monitor as monitor
 import release_storage as storage
@@ -579,6 +580,7 @@ def health_report(base, store, *, required=(), warn_hours=8, root_warn_days=30, 
                         alerts.append(monitor.alert("offsite-status-invalid", "backup"))
                 elif offsite_drill_status is not None:
                     try:
+                        backup_trust.require_unmanaged(offsite_drill_status.parent, backup_trust.STATUS)
                         backup_state.offsite_health(backup_records, offsite_drill_status, now, report,
                                                     max_offsite_drill_hours)
                     except RELEASE_ERRORS:
@@ -689,7 +691,10 @@ def main():
         command.add_argument("--max-backup-age-hours", type=int, help="maximum age of a verified backup (default 30)")
         command.add_argument("--max-drill-age-hours", type=int, help="maximum age of a successful restore drill (default 30)")
         command.add_argument("--offsite-drill-status", type=Path, help="trusted recovery host status file")
-        command.add_argument("--offsite-drill-key", help="pinned Ed25519 public key for signed status")
+        pins = command.add_mutually_exclusive_group()
+        pins.add_argument("--offsite-drill-key", help="pinned Ed25519 public key for signed status")
+        pins.add_argument("--offsite-drill-trust-dir", dest="offsite_drill_key", type=Path,
+                          help="local status verification policy directory")
         command.add_argument("--max-status-age-minutes", type=int, help="maximum signed transfer age (default 60)")
         command.add_argument("--max-offsite-drill-age-hours", type=int, help="maximum off-site drill age (default 174)")
         command.add_argument("--require-channel", action="append", choices=CHANNELS,
@@ -712,11 +717,11 @@ def main():
         if args.offsite_drill_status is not None and args.backup_records is None:
             parser.error("--offsite-drill-status requires --backup-records")
         if args.offsite_drill_key is not None and (
-                not backup_status.PUBLIC.fullmatch(args.offsite_drill_key) or args.offsite_drill_status is None):
-            parser.error("use --offsite-drill-status and a 64-character hex --offsite-drill-key")
+                not backup_trust.valid_pin(args.offsite_drill_key) or args.offsite_drill_status is None):
+            parser.error("use --offsite-drill-status and a status key or trust directory")
         if args.max_status_age_minutes is not None and (
                 args.offsite_drill_key is None or not 1 <= args.max_status_age_minutes <= 10080):
-            parser.error("use --offsite-drill-key and 1..10080 minutes for signed status age")
+            parser.error("use --offsite-drill-key or --offsite-drill-trust-dir and 1..10080 minutes for signed status age")
         if args.max_offsite_drill_age_hours is not None and (
                 args.offsite_drill_status is None or not 1 <= args.max_offsite_drill_age_hours <= 87600):
             parser.error("use --offsite-drill-status and 1..87600 hours for the off-site drill age")

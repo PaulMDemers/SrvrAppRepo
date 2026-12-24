@@ -13,6 +13,7 @@ import time
 import backup_receipts as receipts
 import backup_replica as replica
 import backup_state as records
+import backup_trust
 import release
 from release import require
 from release_monitor import private_path
@@ -25,6 +26,7 @@ def utcnow():
 
 
 def select_local(folder, directory, job, now):
+    backup_trust.require_unmanaged(directory, backup_trust.RECEIPTS)
     require(not (directory / receipts.PACKET).exists(), "signed receipts require --receipt-key")
     state = records.load(directory, job["publisher_sha256"])
     require(state and state.get("replication"), "missing replication state")
@@ -104,6 +106,17 @@ def run(folder, directory, status_dir, identity, scratch, *, interval_hours=168,
                 require(age >= timedelta(0), "future success")
                 if (not force and job["status"] == "ok" and interval_hours == job["interval_hours"]
                         and age < timedelta(hours=interval_hours)):
+                    # Enrolled receivers recheck local trust on each poll so
+                    # revocation is visible before the next weekly drill.
+                    try:
+                        if isinstance(receipt_key, Path):
+                            receipts.load(directory / receipts.PACKET, receipt_key, now, max_receipt_minutes)
+                        else:
+                            backup_trust.require_unmanaged(directory, backup_trust.RECEIPTS)
+                    except ERRORS:
+                        job.update(attempted_at=now.isoformat(), status="failed", phase="selection")
+                        records.save(path, job)
+                        return dict(status="error", phase="selection", last_success=previous)
                     return dict(status="not-due", last_success=previous)
         # Preserve an open failure while retrying. Only a completed restore
         # can resolve it, even if a poll observes an intermediate status.
@@ -149,7 +162,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("folder", type=Path, help="read-only replica mount")
     parser.add_argument("--records", type=Path, required=True, help="trusted copy of publisher records")
-    parser.add_argument("--receipt-key", help="pinned public key for signed receipt delivery")
+    pins = parser.add_mutually_exclusive_group()
+    pins.add_argument("--receipt-key", help="pinned public key for signed receipt delivery")
+    pins.add_argument("--receipt-trust-dir", dest="receipt_key", type=Path,
+                      help="local receipt verification policy directory")
     parser.add_argument("--max-receipt-age-minutes", type=int, help="maximum signed delivery age (default 60)")
     parser.add_argument("--status-dir", type=Path, required=True, help="private recovery host status directory")
     parser.add_argument("--identity", type=Path, required=True)
@@ -163,11 +179,11 @@ def main():
     mode.add_argument("--every-minutes", type=int, help="poll continuously in the foreground")
     mode.add_argument("--force", action="store_true", help="run once even if the last drill is recent")
     args = parser.parse_args()
-    if args.receipt_key is not None and not receipts.HASH.fullmatch(args.receipt_key):
+    if args.receipt_key is not None and not backup_trust.valid_pin(args.receipt_key):
         parser.error("use a 64-character hex --receipt-key")
     if args.max_receipt_age_minutes is not None and (
             not args.receipt_key or not 1 <= args.max_receipt_age_minutes <= 10080):
-        parser.error("use --receipt-key and 1..10080 minutes for receipt age")
+        parser.error("use --receipt-key or --receipt-trust-dir and 1..10080 minutes for receipt age")
     if not 1 <= args.interval_hours <= 87600 or not 1 <= args.max_replica_age_hours <= 87600:
         parser.error("use 1..87600 hours for drill interval and maximum age")
     if not 1 <= args.min_generation <= 2147483647:

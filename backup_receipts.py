@@ -10,14 +10,16 @@ import time
 
 import backup_state as records
 import backup_transfer as transfer
+import backup_trust as trust
 from backup_transfer import require
 from release_monitor import private_path
 
-PACKET = "backup-receipts.signed.json"
+CHANNEL = trust.RECEIPTS
+PACKET = CHANNEL.packet
 KEY = "receipt-signing.pem"
-DOMAIN = b"SrvrAppRepo/backup-receipts/v1\0"
+DOMAIN = CHANNEL.domain
 MAX_BYTES = 1024 * 1024
-FIELDS = {"schema", "issued_at", "captured_at", "drilled_at", "latest", "receipts"}
+FIELDS = CHANNEL.fields
 RECEIPT = {"schema", "verified", "id", "sha256", "publisher_sha256", "reserved_generation",
            "recipient", "target", "encrypted_sha256", "encrypted_bytes"}
 HASH = re.compile("[0-9a-f]{64}")
@@ -80,7 +82,7 @@ def load(path, public, now, max_minutes=None):
             "missing signed receipts")
     with path.open("rb") as stream:
         packet = transfer.decode(stream.read(MAX_BYTES + 1), MAX_BYTES)
-    verify(packet, public, now, max_minutes)
+    verify(packet, trust.current_key(public, CHANNEL, path.parent, packet), now, max_minutes)
     return packet
 
 
@@ -113,12 +115,13 @@ def inventory(directory, now):
     return payload
 
 
-def commit(directory, packet, public, now, *, source=None):
+def commit(directory, packet, public, now, *, incoming, source=None):
     """The complete signed file is also the durable ordering checkpoint."""
     output = directory / PACKET
     previous = records.read(output)
+    prior = trust.previous_key(public, CHANNEL, directory, previous, incoming)
     if previous:
-        old = verify(previous, public, now)
+        old = verify(previous, prior, now)
         new = packet["receipts"][packet["latest"]]
         if previous == packet:
             return "unchanged"
@@ -139,34 +142,36 @@ def commit(directory, packet, public, now, *, source=None):
                 archived = source / ("retired-replica-" + name + ".json")
                 require(records.replica_receipt(archived) == previous["receipts"][name],
                         "missing retirement evidence")
-    records.save(output, packet)
+    trust.save_packet(public, CHANNEL, directory, packet)
     return "published" if source is not None else "received"
 
 
-def publish(directory, key_dir, outbox):
+def publish(directory, key_dir, outbox, *, trust_dir=None):
     transfer.separate(directory, key_dir, outbox)
     key = transfer.signing_key(key_dir, KEY)
     with transfer.locked(directory), transfer.locked(outbox):
+        public = key.public_key().public_bytes_raw().hex()
+        pin = trust.signing_pin(trust_dir, CHANNEL, outbox, public)
         now = utcnow()
         payload = inventory(directory, now)
-        public = key.public_key().public_bytes_raw().hex()
         packet = transfer.sign(DOMAIN, payload, key)
-        status = commit(outbox, packet, public, now, source=directory)
+        status = commit(outbox, packet, pin, now, incoming=public, source=directory)
     return dict(status=status, latest=packet["latest"], count=len(packet["receipts"]))
 
 
 def receive(destination, public, publisher, target, *, url=None, ca_file=None, inbox=None, max_minutes=60):
-    require(HASH.fullmatch(publisher) and TARGET.fullmatch(target) and transfer.PUBLIC.fullmatch(public),
+    require(HASH.fullmatch(publisher) and TARGET.fullmatch(target) and trust.valid_pin(public),
             "invalid publisher, target or receipt key")
     if inbox is not None:
         transfer.separate(destination, inbox)
     packet = transfer.fetch(PACKET, MAX_BYTES, url=url, ca_file=ca_file, inbox=inbox)
     with transfer.locked(destination):
         now = utcnow()
-        current = verify(packet, public, now, max_minutes)
+        incoming = trust.current_key(public, CHANNEL, destination, packet)
+        current = verify(packet, incoming, now, max_minutes)
         require(current["publisher_sha256"] == publisher and current["target"] == target,
                 "receipt publisher or target mismatch")
-        status = commit(destination, packet, public, now)
+        status = commit(destination, packet, public, now, incoming=incoming)
     return dict(status=status, latest=packet["latest"], count=len(packet["receipts"]))
 
 
@@ -178,9 +183,12 @@ def main():
     send.add_argument("--records", type=Path, required=True)
     send.add_argument("--key-dir", type=Path, required=True)
     send.add_argument("--outbox", type=Path, required=True)
+    send.add_argument("--trust-dir", type=Path, help="local signing policy directory")
     get = commands.add_parser("receive", allow_abbrev=False)
     get.add_argument("--destination", type=Path, required=True)
-    get.add_argument("--public-key", required=True)
+    pins = get.add_mutually_exclusive_group(required=True)
+    pins.add_argument("--public-key", help="pinned Ed25519 key in hex")
+    pins.add_argument("--trust-dir", type=Path, dest="public_key", help="local verification policy directory")
     get.add_argument("--publisher-sha256", required=True)
     get.add_argument("--target", required=True)
     source = get.add_mutually_exclusive_group(required=True)
@@ -196,14 +204,14 @@ def main():
         return 0
     if args.every_minutes is not None and not 1 <= args.every_minutes <= 10080:
         parser.error("invalid polling interval")
-    if args.action == "receive" and ((args.ca_file and not args.url) or not transfer.PUBLIC.fullmatch(args.public_key)
+    if args.action == "receive" and ((args.ca_file and not args.url) or not trust.valid_pin(args.public_key)
                                      or not HASH.fullmatch(args.publisher_sha256) or not TARGET.fullmatch(args.target)
                                      or not 1 <= args.max_age_minutes <= 10080):
         parser.error("check the CA, pinned key, publisher, target and transfer age")
     while True:
         try:
             if args.action == "publish":
-                result = publish(args.records, args.key_dir, args.outbox)
+                result = publish(args.records, args.key_dir, args.outbox, trust_dir=args.trust_dir)
             else:
                 result = receive(args.destination, args.public_key, args.publisher_sha256, args.target,
                                  url=args.url, ca_file=args.ca_file, inbox=args.inbox, max_minutes=args.max_age_minutes)

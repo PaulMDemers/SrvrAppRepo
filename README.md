@@ -662,6 +662,16 @@ delivery deadline is 60 minutes. The last successful restore has its own
 174-hour deadline. A newly signed copy of an old result cannot reset the
 drill age.
 
+### Rotate or revoke transfer keys
+
+Use [managed transfer keys](docs/disaster-recovery.md#rotate-and-revoke-transfer-signing-keys)
+to replace a receipt or status signer without resetting the accepted
+inventory or drill history. Each host keeps a separate local policy per
+channel. Stage the replacement public key on the receiver first, switch
+the sender, then confirm the received signature before retiring the old
+key. For suspected compromise, revoke the key on each host immediately.
+Policies and private keys never travel in signed packets.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a

@@ -20,6 +20,7 @@ import backup_schedule
 import backup_state as records
 import backup_status as transfer
 import backup_transfer
+import backup_trust as trust
 import release
 import repo
 
@@ -210,6 +211,72 @@ class OffsiteDrillTest(unittest.TestCase):
             for plain in (self.ledger, self.ledger.parent / records.STATE):
                 shutil.copy2(plain, accepted / plain.name)
             self.assertEqual(self.run_due()["phase"], "selection")
+
+    def test_revocation_blocks_drill_restore_and_monitored_status(self):
+        signing, outbox, received, policy = [self.root / p for p in ("signing", "out", "accepted", "policy")]
+        outbox.mkdir(mode=0o700)
+        received.mkdir(mode=0o700)
+        pin = backup_transfer.keygen(signing, receipts.KEY)["public_key"]
+        item = records.replica_receipt(self.ledger)
+        receipts.publish(self.trusted, signing, outbox)
+        receipts.receive(received, pin, item["publisher_sha256"], item["target"], inbox=outbox)
+        trust.initialize(policy, trust.RECEIPTS, received, pin)
+        cmd = [*self.command, "--receipt-trust-dir", str(policy)]
+        cmd[cmd.index(str(self.trusted))] = str(received)
+        first = json.loads(subprocess.check_output([sys.executable, *cmd], timeout=60))
+        self.assertEqual(first["status"], "completed")
+        self.trusted = received
+        self.now = datetime.now(timezone.utc)
+        self.assertEqual(self.run_due(receipt_key=policy)["status"], "not-due")
+        trust.update(policy, trust.RECEIPTS, "revoke", pin)
+        with patch.object(backup_replica, "recover", side_effect=AssertionError("unexpected decryption")):
+            self.assertEqual(self.run_due(receipt_key=policy)["phase"], "selection")
+        dest = self.root / "no-restore"
+        restore = [sys.executable, backup_replica.__file__, "restore", self.remote, dest,
+                   "--receipt", received / receipts.PACKET, "--receipt-trust-dir", policy,
+                   "--identity", self.key, "--scratch", self.scratch]
+        failed = subprocess.run(restore, capture_output=True, text=True, timeout=60)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn("no trusted", failed.stdout)
+        self.assertFalse(dest.exists())
+
+        keys = self.root / "report-keys"
+        status_pin = transfer.keygen(keys)["public_key"]
+        transfer.publish(self.status, keys, outbox)
+        transfer.receive(self.fixture / "receipts", received, status_pin, inbox=outbox)
+        status_policy = self.root / "status-policy"
+        trust.initialize(status_policy, trust.STATUS, received, status_pin)
+        self.path = received / transfer.PACKET
+        flags = ["--offsite-drill-trust-dir", status_policy]
+        self.health(*flags, monitor=True, status=1)
+        self.assertEqual(self.alerts, {"offsite-drill-failed"})
+        trust.update(status_policy, trust.STATUS, "revoke", status_pin)
+        self.health(*flags, monitor=True, status=1)
+        self.assertEqual(self.alerts, {"offsite-status-invalid"})
+        self.health("--offsite-drill-key", status_pin, status=1)
+        self.assertEqual(self.alerts, {"offsite-status-invalid"})
+
+        # Replace both keys in place and confirm an actual drill clears the alerts.
+        new_receipts, new_status = self.root / "next-receipts", self.root / "next-status"
+        for channel, first, receiver, new_keys, filename in (
+                (trust.RECEIPTS, pin, policy, new_receipts, receipts.KEY),
+                (trust.STATUS, status_pin, status_policy, new_status, transfer.KEY)):
+            sender = self.root / ("sender-" + channel.name)
+            trust.initialize(sender, channel, outbox, first)
+            trust.update(sender, channel, "revoke", first)
+            successor = backup_transfer.keygen(new_keys, filename)["public_key"]
+            for directory in (receiver, sender):
+                trust.update(directory, channel, "stage", successor)
+                trust.update(directory, channel, "activate", successor)
+        receipts.publish(self.fixture / "receipts", new_receipts, outbox, trust_dir=self.root / "sender-receipts")
+        receipts.receive(received, policy, item["publisher_sha256"], item["target"], inbox=outbox)
+        self.now = datetime.now(timezone.utc)
+        self.assertEqual(self.run_due(receipt_key=policy)["status"], "completed")
+        transfer.publish(self.status, new_status, outbox, trust_dir=self.root / "sender-status")
+        transfer.receive(self.fixture / "receipts", received, status_policy, inbox=outbox)
+        self.health(*flags, monitor=True)
+        self.assertFalse(self.alerts)
+        self.assertTrue(any(event["transition"] == "resolved" for event in self.events))
 
     def test_interruption_and_concurrent_job(self):
         with patch.object(backup_replica, "recover", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
