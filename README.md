@@ -279,6 +279,19 @@ srvpkg list
 srvapp run example.hello -- --check
 ```
 
+Each profile source and the live system mirror keep separate UTC
+checkpoints. If the clock moves behind a saved checkpoint, correct
+the clock and retry. If the saved time was too far ahead, first verify
+the correct UTC time independently and publish a fresh, **newer**
+generation. Then run `srvpkg update --recover-clock` for the affected
+profile source or `srvpkg system update --recover-clock` for the
+administrative mirror. A managed CA bundle has its own checkpoint.
+If necessary, recover that first with `srvpkg ca-update --recover-clock`
+and a fresh, newer CA generation. For a pending root change, use
+`rotate-root VERSION --recover-clock` in the same scope. Background
+checks cannot lower a checkpoint. This safeguard cannot establish
+the initial time or detect a frozen clock.
+
 `download` is optional and requires a new output path. Installation by ID
 fetches the package directly. The expected greeting is `Hello from SrvrOS!`.
 
@@ -1170,6 +1183,11 @@ service enable system-update
 Stop after the first two commands and enable the service to refresh
 only the catalog. Plain `enable` upgrades installed packages. Use
 `enable --with-dependencies` only to also authorize new dependencies.
+Use `srvpkg system hold PACKAGE-ID` to exclude a package from unattended
+changes. List holds with `srvpkg system holds` and clear one with
+`srvpkg system unhold PACKAGE-ID`. A required change to a held dependency
+blocks the transaction. Manual CLI upgrades remain available.
+
 A successful service check schedules the next check in six hours.
 Inspect `srvpkg system auto-update status` and
 `/fat/var/log/system-update.log`. A live rollback or root change

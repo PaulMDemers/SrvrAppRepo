@@ -349,6 +349,7 @@ class RepositoryTest(unittest.TestCase):
         folder = Path(self.env["XDG_CONFIG_HOME"]) / "srvros/repository"
         for i in range(15):
             (folder / f"active-test{i}").write_bytes((folder / "active").read_bytes())
+            (folder / f"clock-test{i}").write_bytes((folder / "clock").read_bytes())
         self.cli("--source", "extra", "update", self.origin, self.root, error="Too many")
         self.cli("--source", "test0", "update")
         (folder / "active-test0").unlink()
