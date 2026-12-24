@@ -343,7 +343,7 @@ def validate_https_origin(origin):
         raise ValueError("expected an ASCII DNS name")
 
 
-def system_config(base, origin):
+def system_config(base, origin, channel=None):
     """Pin an independently verified system mirror generation in an OS image."""
     validate_https_origin(origin)
     state = base / "private"
@@ -352,10 +352,18 @@ def system_config(base, origin):
         catalog = read_catalog(state)
         if catalog.get("scope") != "system" or not catalog["version"]:
             raise ValueError("publish a system mirror before creating the system policy")
-        check(base)
+        generation = catalog["version"]
+        if channel is None:
+            check(base)
+        else:
+            import release as channels
+            info = channels.check_channel(base, channel)
+            if info["scope"] != "system" or info["root_version"] != catalog.get("root_version", 1):
+                raise ValueError("promote a system release under the active root before provisioning")
+            generation = info["generation"]
         root = role_directory(state, catalog.get("root_version", 1)) / "root.json"
         config = state / "srvpkg-system.conf"
-        replace(config, f"{origin}\n{catalog['version']}\n".encode() + root.read_bytes())
+        replace(config, f"{origin}\n{generation}\n".encode() + root.read_bytes())
     print(config, "SHA256", hashlib.sha256(config.read_bytes()).hexdigest())
     return config
 
@@ -381,6 +389,13 @@ def read_catalog(state, *, publisher_state=None):
         raise ValueError("invalid publisher catalog")
     if catalog.get("scope", "profile") not in ("profile", "system"):
         raise ValueError("invalid publisher scope")
+    reserved = catalog.get("reserved_version", catalog["version"])
+    if type(reserved) is not int or not catalog["version"] <= reserved <= 2147483647:
+        raise ValueError("invalid reserved generation")
+    withdrawals = catalog.get("withdrawn_at", {})
+    if not isinstance(withdrawals, dict) or any(
+            type(step) is not int or not 1 <= step <= catalog["version"] for step in withdrawals.values()):
+        raise ValueError("invalid withdrawal history")
     mirror_check.root_history(catalog.get("root_version", 1))
     if "offline_root" in catalog:
         # Release snapshots contain only the catalog and public tree.
@@ -418,6 +433,15 @@ def read_catalog(state, *, publisher_state=None):
         except (AttributeError, TypeError, KeyError, ValueError) as exc:
             raise ValueError(f"invalid publisher catalog entry for {key}") from exc
     return catalog
+
+
+def next_generation(catalog):
+    # Channel renewals share the publisher's version space, but do not
+    # change the version or contents of its working public catalog.
+    version = catalog.get("reserved_version", catalog["version"]) + 1
+    if version > 2147483647:
+        raise ValueError("catalog generation limit reached")
+    return version
 
 
 def check_packages(state, pool, targets, staged=None, strict=True, destination=None, scope="profile"):
@@ -505,7 +529,8 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
         fcntl.flock(lock, fcntl.LOCK_EX)
         staged = Path(work)
         catalog = read_catalog(state)
-        version = catalog["version"] + 1
+        version = next_generation(catalog)
+        catalog.pop("reserved_version", None)
         scope = catalog.get("scope", "profile")
         if (delegate or reclaim) and (rotate or scope == "system"):
             raise ValueError("change delegations separately on a profile mirror")
@@ -534,6 +559,8 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
                     raise ValueError(f"cannot withdraw unlisted package {key}")
                 item = packages.pop(key)["info"]["custom"]
                 retired[key] = {"version": item["version"], "revision": item["revision"]}
+                # Preserve the cut-off even after a newer release restores the ID.
+                catalog.setdefault("withdrawn_at", {})[key] = version
             catalog["withdrawn"] = retired
         for path in archives:
             item = import_package(state, staged, path, scope)
@@ -543,6 +570,8 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
             if key in retired:
                 if release(item.custom) <= release(retired[key]):
                     raise ValueError(f"require a newer release of withdrawn package {key}")
+                # Older publisher catalogs did not record withdrawal generations.
+                catalog.setdefault("withdrawn_at", {}).setdefault(key, version)
                 del retired[key]
             previous = packages.get(key)
             if previous and previous["path"] != item.path and release(item.custom) <= release(previous["info"]["custom"]):
@@ -678,7 +707,10 @@ def main():
     publication.add_argument("archives", nargs="*", type=Path)
     commands.add_parser("ca-init", help="generate independent development CA update roles")
     commands.add_parser("ca-publish", help="sign a complete CA snapshot").add_argument("bundle", type=Path)
-    commands.add_parser("system-config", help="pin a published HTTPS system catalog for a boot image").add_argument("origin")
+    config = commands.add_parser("system-config", help="pin a published HTTPS system catalog for a boot image")
+    config.add_argument("origin")
+    config.add_argument("--channel", choices=("development", "testing", "stable"),
+                        help="pin the generation served by this promoted channel")
     commands.add_parser("ca-config", help="create public OS image policy").add_argument("origin")
     commands.add_parser("tls-init", help="generate a development certificate for localhost and QEMU")
     serve = commands.add_parser("serve", help="serve the public tree on loopback")
@@ -708,7 +740,7 @@ def main():
     elif args.command == "ca-publish":
         ca_publish(base, args.bundle)
     elif args.command == "system-config":
-        system_config(base, args.origin)
+        system_config(base, args.origin, args.channel)
     elif args.command == "ca-config":
         ca_config(base, args.origin)
     elif args.command == "tls-init":
@@ -730,15 +762,8 @@ def main():
         directory = base / "public"
         if args.channel:
             import release as channels
-            store = base / "releases"
-            directory = store / args.channel
-            generation = channels.channel_generation(directory)
-            if not generation:
-                parser.error("promote the channel before serving it")
-            channels.release(base, store, "check", generation)
-            # Promotion can race with the initial link lookup or verification.
-            if channels.channel_generation(directory) != generation:
-                parser.error("channel changed during verification, retry")
+            channels.check_channel(base, args.channel)
+            directory = base / "releases" / args.channel
         handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
         port = args.port if args.port is not None else (8443 if args.https else 8080)
         with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:

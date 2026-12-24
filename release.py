@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Validate and promote one static mirror generation at a time on a local filesystem."""
+"""Stage, promote and independently renew signed release channels."""
 import argparse
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 import mirror_check
 import repo
@@ -37,7 +38,7 @@ def read_tree(tree, current, delegated):
     return mirror_check.read_metadata(metadata, current, delegated)
 
 
-def verify(base, tree, catalog, minimum_hours):
+def verify_metadata(base, tree, catalog, minimum_hours):
     """Recheck the actual release tree and the authoritative publisher pins."""
     state = base / "private"
     version = catalog["version"]
@@ -50,8 +51,13 @@ def verify(base, tree, catalog, minimum_hours):
     targets = mirror_check.verified_targets(documents, (state / "root.json").read_bytes(), catalog)
     exact_tree(tree / "pool", (mirror_check.archive_name(item) for item in targets.values()))
     scope = catalog.get("scope", "profile")
-    repo.check_packages(state, tree / "pool", targets, scope=scope)
-    return report(documents, targets, version, current, delegated, scope, minimum_hours)
+    return report(documents, targets, version, current, delegated, scope, minimum_hours), targets
+
+
+def verify(base, tree, catalog, minimum_hours):
+    info, targets = verify_metadata(base, tree, catalog, minimum_hours)
+    repo.check_packages(base / "private", tree / "pool", targets, scope=info["scope"])
+    return info
 
 
 def report(documents, targets, version, current, delegated, scope, minimum_hours):
@@ -74,28 +80,30 @@ def channel_generation(link):
     return int(match[1])
 
 
-def checked_release(base, directory, generation, hours):
+def release_catalog(base, directory, generation):
     exact_tree(directory, ("catalog.json", "public"))
     snapshot = directory / "catalog.json"
     require(snapshot.is_file() and not snapshot.is_symlink(), "unsafe release catalog")
     catalog = repo.read_catalog(directory, publisher_state=base / "private")
     require(catalog["version"] == generation, "wrong staged generation")
+    return catalog
+
+
+def checked_release(base, directory, generation, hours):
+    catalog = release_catalog(base, directory, generation)
     return verify(base, directory / "public", catalog, hours)
 
 
-def release(base, store, action, generation=None, channel=None, minimum_hours=0):
-    base, store = base.resolve(), store.resolve()
-    require(action in ("stage", "check", "promote"), "invalid release action")
-    require(action == "stage" or (type(generation) is int and 0 < generation <= 2147483647),
-            "expected a positive generation number")
-    require(action != "promote" or channel in CHANNELS, "invalid release channel")
-    require(0 <= minimum_hours <= 8760, "expected a validity window of 0 to 8760 hours")
+@contextmanager
+def locked_store(base, store, action):
     require(store != base and not any(store.is_relative_to((base / name).resolve())
                                       for name in ("private", "public")), "choose a separate release store")
     state = base / "private"
     store.mkdir(parents=True, exist_ok=True)
     with (state / "publish.lock").open("rb") as publisher, (store / ".lock").open("a") as lock:
-        fcntl.flock(publisher, fcntl.LOCK_SH)
+        # Both renewal and promotion can allocate a signed generation.
+        writing = action in ("renew", "promote")
+        fcntl.flock(publisher, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
         fcntl.flock(lock, fcntl.LOCK_EX)
         catalog = repo.read_catalog(state)
         # A store belongs to one mirror, including across top-level key rotations.
@@ -109,6 +117,140 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0)
         else:
             require(action == "stage" and not any(store.glob("generation-*")),
                     "release store has no publisher identity")
+        yield catalog, identity
+
+
+def switch_channel(link, previous, generation):
+    require(previous <= generation, "channel rollback refused")
+    if previous != generation:
+        with tempfile.TemporaryDirectory(dir=link.parent) as tmp:
+            candidate = Path(tmp) / "channel"
+            candidate.symlink_to(f"generation-{generation}/public", target_is_directory=True)
+            require(channel_generation(link) == previous, "channel changed during operation")
+            os.replace(candidate, link)
+
+
+def check_channel(base, channel):
+    """Verify the active channel from the default store for serving or provisioning."""
+    require(channel in CHANNELS, "invalid release channel")
+    base = base.resolve()
+    store = (base / "releases").resolve()
+    with locked_store(base, store, "check") as (publisher, _):
+        generation = channel_generation(store / channel)
+        require(generation, "promote the channel before using it")
+        require(generation <= publisher.get("reserved_version", publisher["version"]),
+                "channel ahead of publisher reservations")
+        info = checked_release(base, store / f"generation-{generation}", generation, 0)
+        require(channel_generation(store / channel) == generation, "channel changed during verification, retry")
+        return info
+
+
+def reissue(base, store, link, previous, publisher, source, targets, minimum_hours):
+    """Re-sign exactly one verified package selection under the current role keys."""
+    state = base / "private"
+    version = repo.next_generation(publisher)
+    current = publisher.get("root_version", 1)
+    require(source.get("root_version", 1) == current, "root changed, promote an approved release")
+    require(source.get("scope", "profile") == publisher.get("scope", "profile"), "channel scope changed")
+    require("extras_public" not in source and "extras_public" not in publisher,
+            "external extras signer required, publish a newly signed release")
+    for key in source["packages"]:
+        require(key in publisher["packages"] and publisher.get("withdrawn_at", {}).get(key, 0) <= source["version"],
+                f"cannot renew withdrawn package {key}")
+        require((key in source.get("delegated", ())) == (key in publisher.get("delegated", ())),
+                f"delegation changed for {key}, promote an approved release")
+    directory = store / f"generation-{version}"
+    require(not directory.exists() and not directory.is_symlink(), "reserved generation already exists")
+    pool = store / f'generation-{source["version"]}' / "public/pool"
+    with tempfile.TemporaryDirectory(dir=store) as tmp:
+        candidate = Path(tmp) / "candidate"
+        tree = candidate / "public"
+        metadata = tree / "metadata"
+        metadata.mkdir(parents=True)
+        (tree / "pool").mkdir()
+        repo.check_packages(state, pool, targets, scope=source.get("scope", "profile"),
+                            destination=tree / "pool")
+        for step in range(1, current):
+            root = repo.role_directory(state, step) / "root.json"
+            (metadata / f"{step}.root.json").write_bytes(root.read_bytes())
+        keys = repo.role_directory(state, current)
+        for name, data in repo.sign_metadata(keys, version, targets, None, source.get("delegated")):
+            (metadata / (name + ".json")).write_bytes(data)
+        snapshot = dict(source, version=version)
+        (candidate / "catalog.json").write_text(json.dumps(snapshot, sort_keys=True))
+        result = checked_release(base, candidate, version, minimum_hours)
+        # An interruption may skip a version but must never reuse one that
+        # was visible, including in another store sharing this publisher.
+        repo.replace(state / "catalog.json", json.dumps(dict(publisher, reserved_version=version)).encode())
+        candidate.rename(directory)
+        switch_channel(link, previous, version)
+    return dict(result, channel=link.name, previous_generation=previous, source_generation=source["version"])
+
+
+def promote_from(base, store, publisher, source_name, generation, link, old, minimum_hours):
+    """Promote an explicitly selected active channel, never an arbitrary old snapshot."""
+    require(channel_generation(store / source_name) == generation,
+            "source channel changed, check the active generation")
+    require(generation <= publisher.get("reserved_version", publisher["version"]),
+            "source channel ahead of publisher reservations")
+    directory = store / f"generation-{generation}"
+    source = release_catalog(base, directory, generation)
+    _, targets = verify_metadata(base, directory / "public", source, 0)
+    if old:
+        # A renewal can make the older package set's metadata version higher.
+        # Compare signed package versions, not just generation numbers.
+        previous = store / f"generation-{old}"
+        active = release_catalog(base, previous, old)
+        verify_metadata(base, previous / "public", active, 0)
+        for key, entry in active["packages"].items():
+            candidate = source["packages"].get(key)
+            if candidate is None:
+                require(key in publisher.get("withdrawn", {}), f"promotion would drop {key}")
+            elif candidate != entry:
+                require(repo.release(candidate["info"]["custom"]) > repo.release(entry["info"]["custom"]),
+                        f"promotion would downgrade or replace {key}")
+    result = reissue(base, store, link, old, publisher, source, targets, minimum_hours)
+    return dict(result, source_channel=source_name)
+
+
+def release(base, store, action, generation=None, channel=None, minimum_hours=0, *,
+            within_hours=None, from_channel=None):
+    base, store = base.resolve(), store.resolve()
+    require(action in ("stage", "check", "promote", "renew"), "invalid release action")
+    require(action in ("stage", "renew") or (type(generation) is int and 0 < generation <= 2147483647),
+            "expected a positive generation number")
+    require(action not in ("promote", "renew") or channel in CHANNELS, "invalid release channel")
+    require(from_channel is None or (action == "promote" and from_channel in CHANNELS and from_channel != channel),
+            "choose a different source channel for promotion")
+    require(0 <= minimum_hours <= 8760, "expected a validity window of 0 to 8760 hours")
+    require(within_hours is None or (action == "renew" and 1 <= within_hours < 24),
+            "renewal window must be between 1 and 23 hours")
+    with locked_store(base, store, action) as (publisher, identity):
+        # A reservation belongs to the publisher, never to a package selection.
+        catalog = publisher.copy()
+        floor = catalog.pop("reserved_version", catalog["version"])
+        if action in ("promote", "renew"):
+            link = store / channel
+            old = channel_generation(link)
+            require(old <= floor, "channel ahead of publisher reservations")
+        if from_channel is not None:
+            return promote_from(base, store, publisher, from_channel, generation, link, old, minimum_hours)
+        if action == "renew":
+            if not old and within_hours is not None:
+                return dict(channel=channel, status="unconfigured")
+            require(old, "promote the channel before renewing it")
+            directory = store / f"generation-{old}"
+            source = release_catalog(base, directory, old)
+            # An hourly freshness check needs only authenticated metadata.
+            # When due, reissue verifies every package as it copies it.
+            info, targets = verify_metadata(base, directory / "public", source, 0)
+            if within_hours is not None:
+                minimum_hours = max(minimum_hours, within_hours)
+                if datetime.fromisoformat(info["expires"]) > datetime.now(timezone.utc) + timedelta(hours=minimum_hours):
+                    return dict(info, channel=channel, status="fresh")
+            result = reissue(base, store, link, old, publisher, source, targets, minimum_hours)
+            return dict(result, status="renewed")
+        pin = store / ".identity"
         if action == "stage":
             generation = catalog["version"]
         directory = store / f"generation-{generation}"
@@ -126,26 +268,35 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0)
                     repo.replace(pin, json.dumps(identity, sort_keys=True).encode())
                 candidate.rename(directory)
                 return report
-        report = checked_release(base, directory, generation, minimum_hours)
         if action == "check":
-            return report
+            return checked_release(base, directory, generation, minimum_hours)
         # Refuse to promote yesterday's contents after a withdrawal or rotation.
-        require(generation == catalog["version"] and repo.read_catalog(directory, publisher_state=base / "private") == catalog,
+        require(generation == catalog["version"] and release_catalog(base, directory, generation) == catalog,
                 "only the current publisher generation can be promoted")
+        report, targets = verify_metadata(base, directory / "public", catalog, minimum_hours)
         timestamp = (base / "public/metadata/timestamp.json").read_bytes()
         require(hashlib.sha256(timestamp).hexdigest() == report["timestamp_sha256"],
                 "staged release differs from current publisher timestamp")
-        if action == "promote":
-            link = store / channel
-            old = channel_generation(link)
-            require(old <= generation, "channel rollback refused")
-            if old != generation:
-                with tempfile.TemporaryDirectory(dir=store) as tmp:
-                    candidate = Path(tmp) / "channel"
-                    candidate.symlink_to(f"{directory.name}/public", target_is_directory=True)
-                    os.replace(candidate, link)
-            report["channel"] = channel
-        return report
+        if action == "promote" and old > generation:
+            # Renewal may have advanced this channel past an otherwise
+            # current staged release. Never move the client version backwards.
+            return reissue(base, store, link, old, publisher, catalog, targets, minimum_hours)
+        repo.check_packages(base / "private", directory / "public/pool", targets, scope=report["scope"])
+        if action == "stage":
+            return report
+        switch_channel(link, old, generation)
+        return dict(report, channel=channel)
+
+
+def renew_due(base, store, within_hours=8):
+    """Run one scheduler pass. A broken channel must not starve its peers."""
+    results = {}
+    for channel in CHANNELS:
+        try:
+            results[channel] = release(base, store, "renew", channel=channel, within_hours=within_hours)
+        except (OSError, ValueError, repo.RepositoryError, subprocess.CalledProcessError) as error:
+            results[channel] = dict(channel=channel, status="error", error=str(error))
+    return results
 
 
 def main():
@@ -160,14 +311,37 @@ def main():
         command.add_argument("generation", type=int)
         if action == "promote":
             command.add_argument("channel", choices=CHANNELS)
+            command.add_argument("--from-channel", choices=CHANNELS,
+                                 help="require this exact active source generation and re-sign its package set")
+    renew = commands.add_parser("renew", help="refresh signed metadata without changing packages")
+    renew.add_argument("channel", choices=CHANNELS)
+    due = commands.add_parser("renew-due", help="refresh near-expiry channels once for a scheduler")
+    due.add_argument("--within-hours", type=int, default=8, metavar="HOURS")
+    due.add_argument("--every-minutes", type=int, metavar="MINUTES",
+                     help="keep running in the foreground and repeat after each pass")
     args = parser.parse_args()
-    result = release(args.base, args.store or args.base / "releases", args.action,
-                     getattr(args, "generation", None), getattr(args, "channel", None), args.min_hours)
+    store = args.store or args.base / "releases"
+    if args.action == "renew-due":
+        if args.min_hours or not 1 <= args.within_hours <= 23:
+            parser.error("use --within-hours 1..23 for renew-due")
+        if args.every_minutes is not None and not 1 <= args.every_minutes < 60 * args.within_hours:
+            parser.error("the interval must be positive and shorter than the renewal window")
+        while True:
+            results = renew_due(args.base, store, args.within_hours)
+            print(json.dumps(results, sort_keys=True), flush=True)
+            if args.every_minutes is None:
+                return int(any(result["status"] == "error" for result in results.values()))
+            time.sleep(60 * args.every_minutes)
+    result = release(args.base, store, args.action,
+                     getattr(args, "generation", None), getattr(args, "channel", None), args.min_hours,
+                     from_channel=getattr(args, "from_channel", None))
     print(json.dumps(result, sort_keys=True))
 
 
 if __name__ == "__main__":
     try:
-        main()
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except (OSError, ValueError, repo.RepositoryError, subprocess.CalledProcessError) as error:
         sys.exit(f"release: {error}")

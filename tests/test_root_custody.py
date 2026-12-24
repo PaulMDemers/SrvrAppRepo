@@ -230,6 +230,8 @@ class RootCustodyTest(unittest.TestCase):
             release.release(self.base, store, "stage")
             release.release(self.base, store, "promote", version, "stable")
             self.assertEqual(release.release(self.base, store, "check", 1)["root_version"], 1)
+        renewed = release.release(self.base, store, "renew", channel="stable")
+        self.assertEqual((renewed["generation"], renewed["root_version"]), (3, 2))
         snapshot = store / "generation-2/catalog.json"
         catalog = json.loads(snapshot.read_bytes())
         catalog["offline_root"] = "0" * 64

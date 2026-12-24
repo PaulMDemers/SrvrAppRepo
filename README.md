@@ -237,15 +237,111 @@ when resolving requests. Keep the store itself private to the operator.
 
 Staging copies only verified public files into a numbered generation.
 Promoting rechecks the actual files, role chain, expiry, package signatures
-and dependency graph. Only the current publisher generation can advance a
-channel. Promotion atomically switches a relative symlink on one filesystem.
+and dependency graph. By default, promotion requires the current publisher
+generation. Promotion atomically switches a relative symlink on one filesystem.
 Older generations remain available for inspection. To revert a package,
-publish a corrected release in a newer generation. Refresh expiring
-metadata and promote it before clients reach the expiry deadline.
+publish a corrected release in a newer generation. Use
+[automatic channel renewal](#renew-release-channels) to keep different
+package selections current while testing a candidate.
 
 [Audit a deployed channel](docs/release-audit.md) locally or over HTTPS
 with `audit.py`, the client's public pins and an expected minimum generation.
 Use `--json` for recurring checks without access to publisher state.
+
+### Renew release channels
+
+Each channel keeps its own approved package set. Renewal re-signs the
+**currently served** selection, including a locally signed extras index,
+without advancing it to a newer set of packages. The working mirror in
+`public/`, other channels, and previous release directories stay unchanged.
+Run this separately for each profile or system publisher. The example
+uses the default store under `build/reference/profile/releases`.
+
+```sh
+base=build/reference/profile
+# Check once. Renew channels with 8 hours or less remaining.
+.venv/bin/python release.py --base "$base" renew-due --within-hours 8
+# Alternatively keep a foreground worker running, checking hourly.
+.venv/bin/python release.py --base "$base" renew-due --within-hours 8 --every-minutes 60
+```
+
+The one-shot command is suitable for a scheduler. Each pass prints one JSON
+object with a result per channel. The default window is eight hours, with
+a range of 1–23 hours. Choose an interval shorter than this window and leave
+time for verification and retries. The worker runs immediately, waits after
+each pass and retries failed channels on the next pass. Stop it with Ctrl+C.
+No scheduler is installed by the build.
+
+- `unconfigured` means the link is absent. There is no implicit promotion.
+- `fresh` means the signed metadata lasts beyond the window. This quick
+  check does not read package bodies. Use `audit.py` for a full content audit.
+- `renewed` includes the previous and new generations, expiry and timestamp
+  fingerprint. Record the new generation and fingerprint for that channel.
+- `error` leaves the old channel in place. The other channels are still
+  checked. A one-shot run with any errors exits 1. Monitor every pass.
+
+To force renewal before expiry, run
+
+```sh
+.venv/bin/python release.py --base "$base" --min-hours 6 renew stable
+```
+
+The publisher validates the signed metadata and checks the archive bytes,
+publisher signatures and dependency graph while copying. It verifies the
+new generation before switching the channel. Each generation uses a
+separate copy of its archives. Monitor free space. Keep the release store
+private and writable only by the trusted publisher.
+
+**Generation numbers are shared across a publisher.** For example, stable
+can serve revision 1 at generation 1 while development serves revision 2 at
+generation 2. Renewing stable produces generation 3 with revision 1. A later
+`promote 2 stable` re-signs the current staged selection as generation 4,
+so clients can accept revision 2 without lowering their generation floor.
+Use the generation returned by promotion for audits. Keep separate floors
+per channel.
+
+If development has moved on since testing, specify the channel and the
+generation you reviewed. For example, to ship testing generation 2 to stable
+while development is already on generation 3, run
+
+```sh
+.venv/bin/python release.py --base "$base" promote 2 stable --from-channel testing
+```
+
+This requires testing to still point to generation 2. It re-signs the
+reviewed package set at a new generation for stable. If testing has renewed,
+check the new generation before retrying. Cross-channel promotion rejects
+package downgrades, changes at the same package version and revision, and
+removal of packages the publisher has not withdrawn.
+
+Back up `private/catalog.json` together with the release stores. It tracks
+the highest reserved generation, even when renewal leaves the working
+catalog on an older version. A failed switch can skip a generation. Retry
+the operation without lowering the reservation or redirecting links by hand.
+Use this publisher version for all writes once renewal is enabled.
+When upgrading an existing store, review each active selection first.
+Older catalogs did not keep a history of withdrawals after a package ID
+was restored. Promote a current, verified selection on any affected channel
+before starting the worker.
+
+**Operator intervention** is required if metadata has expired, the root is
+changing or too close to expiry, an external extras signer is needed,
+or the channel contains a withdrawn package or changed delegation.
+Renewal never rotates the root or replaces an external signer. Publish,
+verify, stage and explicitly promote a corrected selection. Withdrawals
+do not automatically remove packages from other channels. Promote the
+withdrawal to every affected channel promptly. Continue refreshing the
+working mirror separately if it is served directly.
+
+For a new system image, pin the generation of the intended channel rather
+than assuming the working mirror matches it. This uses the default store.
+
+```sh
+.venv/bin/python repo.py --base build/reference/system system-config https://10.0.2.2:9443 --channel development
+```
+
+Provision the resulting `private/srvpkg-system.conf` and the matching public
+publisher key through the existing trusted boot process.
 
 ### Development certificates
 

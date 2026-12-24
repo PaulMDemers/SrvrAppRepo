@@ -87,8 +87,11 @@ status and SHA-256 fingerprints. `root_sha256` identifies version 1 for
 comparison with the staging report. `pinned_root_sha256` identifies the
 supplied client root, `active_root_sha256` the newest root, and
 `publisher_sha256` the supplied key file bytes. Compare `timestamp_sha256`
-with the independently recorded promotion fingerprint to confirm the
-specific release. A newer generation may also satisfy the minimum.
+with the fingerprint from the latest promotion or
+[renewal](../README.md#renew-release-channels) for that channel.
+Renewal changes both the generation and the timestamp fingerprint even
+when every package stays the same. A newer generation may also satisfy
+the minimum.
 
 The verifier checks the entire root history including the exact pinned
 version, both signatures on each transition, active role expiry, signed
@@ -100,8 +103,8 @@ files and linked entries. Only managed channel links at the top level are
 accepted. The channel generation must match the signed timestamp.
 
 A failed check exits 1. With `--json`, read the `error` field when
-`ok` is false. Incorrect command syntax exits 2. If promotion changed the
-channel during verification, retry the check against the new generation.
+`ok` is false. Incorrect command syntax exits 2. If a promotion or renewal
+changed the channel during verification, retry against the new generation.
 For a persistent failure, check the pins, clock and deployment record.
 Compare the tree to the staged release and restore a verified copy or
 [promote a corrected generation](../README.md#stage-and-promote-a-release).

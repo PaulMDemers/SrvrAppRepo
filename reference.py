@@ -42,7 +42,7 @@ def create(root, *, system_origin="https://10.0.2.2:9443"):
         files = {"ca.pem": private / "tls/ca.pem", "root.json": private / "root.json",
                  "publisher.hex": private / "publisher.hex"}
         if system:
-            files["srvpkg-system.conf"] = repo.system_config(base, system_origin)
+            files["srvpkg-system.conf"] = repo.system_config(base, system_origin, channel="development")
             files["srvpkg-system.pub"] = private / "publisher.hex"
         for name, source in files.items():
             shutil.copyfile(source, public / name)

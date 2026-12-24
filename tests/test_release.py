@@ -109,9 +109,17 @@ class ReleaseTest(unittest.TestCase):
                 self.assertIn("generation 1", first)
                 repo.publish(self.base, [repo.hello(self.base, 2)])
                 cli("stage")
-                cli("promote", "2", "testing")
+                cli("promote", "2", "development")
+                renewed = cli("renew", "testing")
+                self.assertEqual(renewed["generation"], 3)
                 updated = subprocess.check_output(tool, env=env, text=True, timeout=30)
-                self.assertIn("generation 2", updated)
+                self.assertIn("generation 3", updated)
+                # The staged package selection is now older than the client's
+                # metadata floor. Promotion must not lower that floor.
+                self.assertEqual(cli("promote", "2", "testing")["generation"], 4)
+                updated = subprocess.check_output(tool, env=env, text=True, timeout=30)
+                self.assertIn("generation 4", updated)
+                self.assertEqual(release.channel_generation(self.store / "development"), 2)
             finally:
                 server.shutdown()
 
