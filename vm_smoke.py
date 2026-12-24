@@ -19,6 +19,7 @@ import time
 
 import repo
 import mirror_tls
+import pack_tree
 
 sys.path.insert(0, str(repo.OS / "tools"))
 from exfat_test_image import ExfatFixture
@@ -179,6 +180,12 @@ srvpkg auto-clean enable || exit 1
 """
         if catalog == "system-browser":
             setup = setup.split("srvpkg update ", 1)[0] + "srvpkg system update || exit 1\n"
+        if catalog == "units":
+            setup = setup.replace("srvpkg auto-refresh enable", "srvpkg trust /fat/repo/publisher.hex Reference")
+            setup += """srvpkg install --repo org.srvrtools.units || exit 1
+srvapp run org.srvrtools.units -- --convert 32 F C || exit 1
+srvapp run org.srvrtools.units -- --convert 2.5 mi km || exit 1
+"""
         if catalog == "browser":
             setup = setup.replace("srvpkg auto-refresh enable", "srvpkg trust /fat/repo/publisher.hex Reference")
             setup += f"srvpkg --source extras update {origin} /fat/repo/root.json /fat/repo/ca.pem || exit 1\n"
@@ -308,6 +315,11 @@ srvpkg list || exit 1
 srvapp run example.system-hello -- --check || exit 1
 echo system-browser-ok
 """
+        if catalog == "units":
+            verify = PROFILE + """srvpkg remove org.srvrtools.units || exit 1
+srvpkg list || exit 1
+echo units-removed
+"""
         if catalog == "browser":
             verify = PROFILE + """srvpkg list || exit 1
 srvapp run example.hello -- --check || exit 1
@@ -359,11 +371,13 @@ def scheduled_refresh(timestamp, original, send):
     print("PASS: supervised CA retry, activation, six-hour schedule and disable without a profile")
 
 
-def package_browser(base, send, system=False):
-    """Use real desktop search, keyboard focus and the public Packages UI."""
+def desktop_session(base, send, catalog):
+    """Drive native applications with desktop search and keyboard focus."""
     from desktop_foundation_smoke import QMP
 
-    send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"exited status=0")
+    system, units = catalog == "system-browser", catalog == "units"
+    expected = [b"Installed org.srvrtools.units", b"0 C", b"4.02336 km"] if units else []
+    send("run /fat/bin/sh /fat/repo/first.sh", b"catalog-ready", b"exited status=0", *expected)
     qmp = QMP(base / "qmp.sock")
 
     def shortcut(keys):
@@ -385,6 +399,18 @@ def package_browser(base, send, system=False):
         time.sleep(.8)
         shortcut("meta_l-spc")
         yield b"launcher opened"
+        if units:
+            type_text("units")
+            qmp.key("ret")
+            yield b"size=520x240"
+            time.sleep(.6)
+            shortcut("ctrl-a")
+            type_text("32")
+            qmp.key("tab")
+            qmp.key("ret")
+            shot("units")
+            close()
+            return
         type_text("packages")
         qmp.key("ret")
         if system:
@@ -480,12 +506,17 @@ def package_browser(base, send, system=False):
 
     try:
         send("run /fat/bin/deskd --profile=/fat/home/repo-test --apps-trace --scale=1",
-             b"browser applied source=system generation=2 updates=0" if system
+             b"size=520x240" if units else b"browser applied source=system generation=2 updates=0" if system
              else b"browser applied source=default generation=2 updates=0", b"session: phase=empty",
              drive=drive, timeout=360)
     finally:
         qmp.stream.close()
         qmp.sock.close()
+    if units:
+        send("run /fat/bin/sh /fat/repo/second.sh", b"No installed profile packages.",
+             b"units-removed", b"exited status=0")
+        print("PASS: install Units over HTTPS, run conversions, launch from desktop and remove")
+        return
     if system:
         send("run /fat/bin/sh /fat/repo/second.sh", b"Checked example.system-hello 1.0.0-2",
              b"No installed profile packages.", b"Bundle resource: Hello from SrvrOS!", b"system-browser-ok")
@@ -692,8 +723,8 @@ def live_system(base, power=False):
     print("PASS: live system installation, upgrade, reboot, rollback, launch and removal")
 
 
-def live_repository(base, origin, automatic=False):
-    repo.publish(base, [repo.hello(base, 1)])
+def live_repository(base, origin, automatic=False, tree=False):
+    repo.publish(base, [pack_tree.build(base) if tree else repo.hello(base, 1)])
     source = repo.system_config(base, origin)
     iso = system_iso(base, None, live=True, source=source)
     disk = base / "remote.exfat"
@@ -708,6 +739,10 @@ def live_repository(base, origin, automatic=False):
         print("PASS: supervised system upgrade, opt-in, refresh only, preview, rollback and disable")
         return
     shutil.copyfile(repo.OS / "build/srvros.exfat", disk)
+    if tree:
+        boot(base, disk, iso, live="tree")
+        print("PASS: HTTPS system install, execute and remove the native tree command")
+        return
     boot(base, disk, iso, live="remote")
     print("PASS: live HTTPS system catalog, plan, install, signing root rotation, upgrade and rollback")
 
@@ -739,9 +774,17 @@ def live_commands(base, send, phase, startup):
                 send(tool + "rollback", b"generation 3.", ok)
                 return
         send(f"run /cut {phase[4:]} system install /fat/repo/second.srvpkg", cut=True)
-    elif phase in ("remote", "automatic"):
+    elif phase in ("remote", "automatic", "tree"):
         send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
         send(tool + "update", b"System repository generation 1, root 1", ok)
+        if phase == "tree":
+            send(tool + "plan --repo srvros.tree", b"Install srvros.tree", ok)
+            send(tool + "install --repo srvros.tree", b"generation 1.", ok)
+            send(tool + "check", b"Checked srvros.tree 1.0.0-1", ok)
+            send("run /usr/bin/tree --version", b"tree 1.0.0", ok)
+            send("run /usr/bin/tree -L 1 /usr/bin", b"-- tree", b"directories", ok)
+            send(tool + "remove srvros.tree", b"generation 2.", ok)
+            return
         send(tool + "search Hello", b"example.system-hello\t1.0.0-1", ok)
         send(tool + "plan --repo example.system-hello", b"Install example.system-hello", ok)
         send(tool + "install --repo example.system-hello", b"generation 1.", ok)
@@ -865,8 +908,8 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
                 print("PASS: system install, upgrade, rollback and shared launch with and without profiles")
                 return
             send("run /fat/bin/sh -c dhcp", b"10.0.2.15")
-            if catalog in ("browser", "system-browser"):
-                return package_browser(base, send, catalog == "system-browser")
+            if catalog in ("browser", "system-browser", "units"):
+                return desktop_session(base, send, catalog)
             if catalog:
                 return catalog_refresh(base, send, catalog)
             if background:
@@ -916,6 +959,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     system_tests = parser.add_mutually_exclusive_group()
     system_tests.add_argument("--delegations", action="store_true", help="resolve a delegated profile dependency")
+    system_tests.add_argument("--tree", action="store_true", help="install and run the native tree utility")
     system_tests.add_argument("--automatic-system", action="store_true", help="supervise opt-in system upgrades")
     system_tests.add_argument("--live-repository", action="store_true", help="install live system packages over HTTPS")
     system_tests.add_argument("--power-recovery", action="store_true", help="kill QEMU across live catalog publication")
@@ -927,6 +971,8 @@ if __name__ == "__main__":
     desktop = parser.add_mutually_exclusive_group()
     desktop.add_argument("--system-browser", dest="catalog", action="store_const", const="system-browser",
                          help="review, install and upgrade shared packages through Packages")
+    desktop.add_argument("--units", dest="catalog", action="store_const", const="units",
+                         help="install and exercise the Units converter")
     desktop.add_argument("--package-browser", dest="catalog", action="store_const", const="browser",
                          help="install and update an app from the graphical Packages window")
     desktop.add_argument("--catalog", action="store_const", const="refresh", help="check desktop catalog refresh")
@@ -955,7 +1001,8 @@ if __name__ == "__main__":
     desktop.add_argument("--auto-resume", dest="catalog", action="store_const", const="resume",
                          help="skip a rejected release after cleanup and resume at a newer revision")
     args = parser.parse_args()
-    addons = args.system_packages or args.live_system or args.live_repository or args.automatic_system or args.power_recovery
+    remote = args.live_repository or args.automatic_system or args.tree
+    addons = args.system_packages or args.live_system or remote or args.power_recovery
     if (addons or args.delegations) and (args.catalog or args.system_ca or args.auto_ca or args.background_ca):
         parser.error("system package and delegation tests require separate images")
     if args.catalog and (args.system_ca or args.auto_ca or args.background_ca):
@@ -965,9 +1012,9 @@ if __name__ == "__main__":
         repo.initialize(base, system=addons or args.catalog == "system-browser")
         mirror_tls.initialize(base / "private/tls")
         mirror_tls.initialize(base / "private/other")
-        if args.live_repository or args.automatic_system:
+        if remote:
             with mirror(base) as origin:
-                live_repository(base, origin, args.automatic_system)
+                live_repository(base, origin, args.automatic_system, args.tree)
             sys.exit(0)
         if args.live_system or args.power_recovery:
             live_system(base, args.power_recovery)
@@ -983,6 +1030,8 @@ if __name__ == "__main__":
             repo.publish(base, [repo.hello(base, 1)])
         elif args.catalog in STANDALONE_UPDATES:
             repo.publish(base, [repo.build_app(base, "postcard", 1, standalone=True)])
+        elif args.catalog == "units":
+            repo.publish(base, [repo.build_app(base, "units", 1)])
         elif args.delegations:
             signer = base / "signer"
             repo.extras_init(signer, base / "private/publisher.pub")

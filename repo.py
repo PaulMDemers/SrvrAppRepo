@@ -127,7 +127,7 @@ def build_app(base, name, revision, *, hello_revision=None, hello_before=None, s
     system = read_catalog(base / "private").get("scope") == "system"
     if system:
         if name != "hello":
-            raise ValueError("the system mirror provides only the Hello example")
+            raise ValueError("this app requires a profile mirror")
         recipe.update(scope="system", id="example.system-hello", name="System Hello",
                       applications=[{"id": "example.system-hello", "path": "apps/SystemHello.app"}])
     if standalone:
@@ -647,7 +647,7 @@ def main():
     accept = commands.add_parser("accept-root", help="pin the signed initial root")
     accept.add_argument("root", type=Path)
     accept.add_argument("--sha256", required=True, help="independently confirmed root fingerprint")
-    for name in ("hello", "postcard"):
+    for name in ("hello", "postcard", "units"):
         command = commands.add_parser(name, help=f"pack {name} from the cross-build")
         command.add_argument("--revision", type=int, default=1)
         if name == "postcard":
@@ -713,7 +713,7 @@ def main():
         if not (base / "private/root.json").is_file():
             parser.error("run init before tls-init")
         mirror_tls.initialize(base / "private/tls")
-    elif args.command in ("hello", "postcard"):
+    elif args.command in ("hello", "postcard", "units"):
         build_app(base, args.command, args.revision, hello_revision=getattr(args, "hello_revision", None),
                   hello_before=getattr(args, "hello_before", None), standalone=getattr(args, "standalone", False))
     elif args.command == "publish":

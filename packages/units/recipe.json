@@ -1,0 +1,11 @@
+{
+  "id": "org.srvrtools.units",
+  "name": "Units",
+  "version": "1.0.0",
+  "revision": 1,
+  "platform": "x86_64-srvros",
+  "abi": "srvros-static-1",
+  "scope": "profile",
+  "requires": [],
+  "applications": [{"id": "org.srvrtools.units", "path": "apps/Units.app"}]
+}

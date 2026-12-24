@@ -1,7 +1,8 @@
 # SrvrAppRepo
 
 Publish signed SrvrOS profile apps or [system packages](#system-packages) to a static directory. The reference
-apps are the SDK's Hello and Postcard, which reads Hello's greeting.
+apps include the SDK's Hello, Postcard (which reads Hello's greeting),
+and [Units](#units), a standalone desktop converter.
 A publisher signs each `.srvpkg` and a separate set of repository keys
 signs the catalog with [python-tuf](https://github.com/theupdateframework/python-tuf).
 The native client uses the same package verification and profile installer as
@@ -1274,6 +1275,40 @@ return to personal packages.
 cancels a review, installs and upgrades an app, verifies the system
 copy and checks that the profile stayed empty.
 
+### Install the tree command
+
+The `srvros.tree` system package installs one native command at
+`/usr/bin/tree`. The build leaves it out of the base image. On the
+publisher, use an initialized system mirror and the matched SrvrOS build.
+
+```sh
+make build
+.venv/bin/python pack_tree.py --base build/system
+.venv/bin/python repo.py --base build/system publish build/system/tree-1.0.0-1.srvpkg
+.venv/bin/python repo.py --base build/system check
+```
+
+With the [live HTTPS policy](#live-installation-over-https) provisioned,
+use the administrative shell on a disposable guest disk.
+
+```sh
+srvpkg system update
+srvpkg system plan --repo srvros.tree
+srvpkg system install --repo srvros.tree
+srvpkg system check
+/usr/bin/tree --version
+/usr/bin/tree -L 1 /usr/bin
+srvpkg system remove srvros.tree
+```
+
+Run `tree` to list the current directory in alphabetical order. Use `-a`
+to include hidden entries, `-d` for directories only and `-L N` to limit
+depth to 1–32 levels (default 32). Links appear with `@` and are skipped
+during traversal. Use `pack_tree.py --revision 2` for the next package
+revision and publish the new archive before upgrading the guest.
+
+Run `make vm-tree` to test the native command in a disposable guest.
+
 ### Scheduled system upgrades
 
 After a successful `srvpkg system update`, an administrator can opt in.
@@ -1308,6 +1343,32 @@ service disable system-update
 
 Run `make vm-automatic-system` to exercise enrollment, a supervised
 upgrade and rollback on a disposable guest disk.
+
+## Units
+
+Build a signed profile package with no external app dependencies. After
+`make build` and mirror initialization, run these commands on the publisher.
+
+```sh
+.venv/bin/python repo.py units
+.venv/bin/python repo.py publish build/units-1.0.0-1.srvpkg
+```
+
+With the catalog and publisher trusted in a persistent profile, run
+`srvpkg update` and `srvpkg install --repo org.srvrtools.units`. Launch
+**Units** to convert as you type, or use the same conversion engine in
+Terminal.
+
+```sh
+srvapp run org.srvrtools.units -- --convert 2.5 mi km
+# 4.02336 km
+```
+
+Supported pairs work in either direction. Use `C F`, `mi km`, `in cm`,
+`lb kg` or `GiB MiB`. Enter up to six decimal places with absolute
+value under one million. Results round to the nearest millionth.
+`make vm-units` exercises installation, conversion and removal on
+a disposable guest.
 
 ## Scope
 
