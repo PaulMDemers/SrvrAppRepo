@@ -1,0 +1,9 @@
+{
+  "format": 1,
+  "id": "org.srvrtools.units",
+  "name": "Units",
+  "version": "1.0.0",
+  "entry": "bin/units",
+  "platform": "x86_64-srvros",
+  "sdk": 1
+}
