@@ -395,6 +395,104 @@ with a verified `publisher` subdirectory. Inspect metadata expiry or add
 `--require-fresh`. Follow the cutover checks below using the recovered tree
 and omit the second restore.
 
+### Automate off-site restore drills
+
+Use a dedicated recovery host with the matched checkout, build tools
+and age. This job needs access to the decryption identity and handles
+the publisher's plaintext keys. Only enable unattended drills if your
+key custody policy permits that access. Keep the identity off the
+publisher and the remote store. For a physically offline identity,
+continue with the manual drill above.
+
+Prepare separate owner-only directories (0700) and files (0600).
+
+- Mount the replica directory read-only, including its original
+  `.srvrapprepo-target` marker. Its path may differ from the publishing host.
+- Provision read-only copies of `backup-status.json` and the latest verified
+  `replica-SNAPSHOT_ID.json` over a trusted channel independent of the
+  ciphertext. Refresh these records after each transfer. Keep the status
+  and receipt consistent. Never select a snapshot by remote filename alone.
+- Supply a protected native age identity usable without an interactive
+  prompt. Keep it outside the replica, receipts, scratch and status paths.
+- Use private encrypted scratch with room for a staged ciphertext, the
+  decrypted archive and the restored tree. Use a separate persistent status
+  directory per series. Preserve that directory across restarts.
+
+Run one immediate rehearsal on the recovery host. Supply current generation
+and channel floors from independent deployment records. This example assumes
+the stable channel is required.
+
+```sh
+replica=/mnt/offsite/profile
+trusted=/secure/incoming/profile
+status=/secure/drill-results/profile
+scratch=/secure/drills/profile
+identity=/secure/recovery/profile.agekey
+.venv/bin/python backup_offsite_drill.py "$replica" --records "$trusted" \
+    --status-dir "$status" --identity "$identity" --scratch "$scratch" \
+    --min-generation "$FLOOR" --min-channel "releases/stable=$STABLE" --force
+```
+
+Repeat the command from an hourly timer without `--force`, or replace
+`--force` with `--every-minutes 60` for foreground polling. The first
+drill runs immediately. Later successful passes wait `--interval-hours`
+(default 168). The worker locks the status directory and retries an
+interrupted or failed drill on the next poll. Update floors when releases
+change and use `--force` to test a new policy immediately.
+
+The latest capture, local drill and confirmed transfer must agree. The
+default `--max-replica-age-hours 30` assumes daily transfers. A stale or
+future capture, an older generation or changed ciphertext for a previously
+tested ID stops selection. A drill checks ciphertext, decryption, publisher
+identity, the reconstructed tree, release metadata, keys and channel floors.
+Where recorded, it also compares restored release history with the replica
+receipt. Expired metadata produces a warning by default. Add
+`--require-fresh` to fail the drill on expiry. No promotion or cutover occurs.
+After an abrupt host failure, inspect scratch for leftover sensitive files
+before bringing the worker back online.
+
+### Monitor off-site drill health
+
+The job writes `offsite-drill.json` in the status directory and prints JSON
+for each pass. Export only the status file through an authenticated channel
+to an owner-only directory on the monitoring host. Replace it atomically,
+including on failed attempts. Keep the return path separate from credentials,
+receipts and scratch. Transport and authentication are operator-managed.
+The monitor trusts this file as a report from the recovery host.
+
+On the publisher, point the normal health check and monitored worker at
+the received file. Keep these options on every monitored pass.
+
+```sh
+base=build/reference/profile
+records=/secure/receipts/profile
+report=/secure/received/profile/offsite-drill.json
+.venv/bin/python release.py --base "$base" health --backup-records "$records" \
+    --offsite-drill-status "$report" --max-offsite-drill-age-hours 174
+.venv/bin/python release.py --base "$base" renew-due --monitor --every-minutes 60 \
+    --backup-records "$records" --offsite-drill-status "$report"
+```
+
+The default deadline of 174 hours allows six hours beyond a weekly drill.
+Adjust it for the chosen cadence and transfer delays. The monitor compares
+the report with the publisher, target and retained receipt. Keep the last
+tested replica and receipt until a new drill succeeds. Use an off-site
+retention pin if necessary.
+
+- On `offsite-drill-failed`, inspect the phase. Check mount and receipt sync
+  for `selection`, identity, space and channel floors for `restore`, and
+  recorded history and publisher identity for `validation`. Use the manual
+  drill on the recovery host for further diagnostics. A failure preserves
+  the previous success and still raises an immediate alert.
+- A first attempt in progress reports `offsite-drill-pending`. An attempt
+  still running after six hours reports `offsite-drill-stalled`. Check the
+  worker and status delivery for missing, stale or future-dated reports.
+  A missing or inconsistent receipt invalidates the reported success.
+- Monitor the job's own exit status and JSON too. A one-shot error exits 1.
+  A `schedule` error can prevent status updates. Check startup permissions,
+  locking and clock synchronization. Confirm a successful retry and the
+  resolved alert before treating the incident as closed.
+
 ## Restore and cut over
 
 1. Stop publishing and isolate the original writer, including every

@@ -626,6 +626,20 @@ the newest 30 copies, snapshots under 30 days old, local copies, pins and
 legacy replicas without recorded release history. Health checks using
 `--backup-records` report failed or overdue verification after enrollment.
 
+### Schedule off-site restore drills
+
+Run [the off-site drill job](docs/disaster-recovery.md#automate-off-site-restore-drills)
+on a dedicated recovery host with a read-only replica mount, independently
+trusted receipts and a protected age identity. It decrypts and checks the
+latest transferred snapshot in private scratch space, then removes the
+test tree. The default cadence is weekly. No job or transport is installed.
+
+Give the publisher only a trusted copy of `offsite-drill.json`. Use
+`--offsite-drill-status FILE` alongside `--backup-records DIR` on both
+`health` and `renew-due --monitor`. The default maximum successful drill
+age is 174 hours. The report and alert transitions distinguish off-site
+restore failures from local drills and ciphertext checks.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a
