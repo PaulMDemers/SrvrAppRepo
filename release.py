@@ -70,7 +70,7 @@ def checked_release(base, directory, generation, hours):
     exact_tree(directory, ("catalog.json", "public"))
     snapshot = directory / "catalog.json"
     require(snapshot.is_file() and not snapshot.is_symlink(), "unsafe release catalog")
-    catalog = repo.read_catalog(directory)
+    catalog = repo.read_catalog(directory, publisher_state=base / "private")
     require(catalog["version"] == generation, "wrong staged generation")
     return verify(base, directory / "public", catalog, hours)
 
@@ -122,7 +122,7 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0)
         if action == "check":
             return report
         # Refuse to promote yesterday's contents after a withdrawal or rotation.
-        require(generation == catalog["version"] and repo.read_catalog(directory) == catalog,
+        require(generation == catalog["version"] and repo.read_catalog(directory, publisher_state=base / "private") == catalog,
                 "only the current publisher generation can be promoted")
         timestamp = (base / "public/metadata/timestamp.json").read_bytes()
         require(hashlib.sha256(timestamp).hexdigest() == report["timestamp_sha256"],

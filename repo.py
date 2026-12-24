@@ -21,15 +21,16 @@ import mirror_check
 import mirror_tls
 
 from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from securesystemslib.signer import CryptoSigner, SSlibKey
 from tuf.api.metadata import DelegatedRole, Delegations, Metadata, MetaFile, Root, Snapshot, TargetFile, Targets, Timestamp
-from tuf.api.serialization.json import JSONSerializer
+from tuf.api.exceptions import RepositoryError
+
+import mirror_keys
+from mirror_keys import ROLES, SERIALIZER, generate_key, role_directory, role_signer
 
 HERE = Path(__file__).resolve().parent
 OS = Path(os.environ.get("SRVROS", HERE.parent / "SrvrOS")).resolve()
-ROLES = ("root", "targets", "snapshot", "timestamp")
-SERIALIZER = JSONSerializer(compact=True)
 
 
 def replace(path, data):
@@ -39,11 +40,6 @@ def replace(path, data):
         os.replace(temporary, path)
 
 
-def role_signer(state, role):
-    key = (state / (role + ".pem")).read_bytes()
-    return CryptoSigner(serialization.load_pem_private_key(key, password=None))
-
-
 def signed(role, state, name=None):
     signer = role_signer(state, name or role.type)
     metadata = Metadata(role)
@@ -51,19 +47,12 @@ def signed(role, state, name=None):
     return metadata.to_bytes(SERIALIZER)
 
 
-def generate_key(state, name):
-    key = Ed25519PrivateKey.generate()
-    with (state / (name + ".pem")).open("xb") as stream:
-        os.fchmod(stream.fileno(), 0o600)
-        stream.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
-                                       serialization.NoEncryption()))
-    return key
-
-
-def initialize_keys(state, roles, version=1, previous=None):
+def initialize_keys(state, roles, version=1, previous=None, offline=False):
     state.mkdir(mode=0o700, parents=True)
     root = Root(version=version, consistent_snapshot=False, expires=datetime.now(timezone.utc) + timedelta(days=365))
     for name in roles:
+        if offline and name == "root":
+            continue
         key = generate_key(state, name)
         if name == "publisher":
             (state / "publisher.hex").write_text(key.public_key().public_bytes_raw().hex() + "\n")
@@ -71,6 +60,8 @@ def initialize_keys(state, roles, version=1, previous=None):
                 serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
         else:
             root.add_key(CryptoSigner(key).public_key, name)
+    if offline:
+        return
     metadata = Metadata(root)
     metadata.sign(role_signer(state, "root"))
     if previous is not None:
@@ -78,19 +69,46 @@ def initialize_keys(state, roles, version=1, previous=None):
     (state / "root.json").write_bytes(metadata.to_bytes(SERIALIZER))
 
 
-def role_directory(state, version):
-    return state if version == 1 else state / f"roles-{version}"
-
-
-def initialize(base, system=False):
+def initialize(base, system=False, offline=False):
     state = base / "private"
-    initialize_keys(state, (*ROLES, "publisher"))
+    initialize_keys(state, (*ROLES, "publisher"), offline=offline)
     catalog = {"version": 0, "packages": {}}
     if system:
         catalog["scope"] = "system"
+    if offline:
+        catalog["offline_root"] = None
     (state / "catalog.json").write_text(json.dumps(catalog))
+    if offline:
+        request_root(base)
     for filename in ("root.json", "publisher.pub" if system else "publisher.hex"):
-        print(filename, "SHA256", hashlib.sha256((state / filename).read_bytes()).hexdigest())
+        if not offline or filename != "root.json":
+            print(filename, "SHA256", hashlib.sha256((state / filename).read_bytes()).hexdigest())
+
+
+def request_root(base):
+    state = base / "private"
+    with (state / "publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        catalog = read_catalog(state)
+        if catalog["version"]:
+            version = catalog.get("root_version", 1) + 1
+        elif "offline_root" in catalog:
+            version = 1
+        else:
+            raise ValueError("publish a generation before migrating an existing publisher")
+        return mirror_keys.prepare_root(state, version)
+
+
+def accept_initial_root(base, path, expected):
+    state = base / "private"
+    with (state / "publish.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        catalog = read_catalog(state)
+        if catalog["version"] or "offline_root" not in catalog:
+            raise ValueError("accept-root requires an unpublished offline-root mirror")
+        mirror_keys.accept_root(state, 1, path, expected)
+        catalog["offline_root"] = expected
+        replace(state / "catalog.json", json.dumps(catalog).encode())
 
 
 def system_tool(store, key, *args):
@@ -356,7 +374,7 @@ def ca_config(base, origin):
     return config
 
 
-def read_catalog(state):
+def read_catalog(state, *, publisher_state=None):
     catalog = json.loads((state / "catalog.json").read_bytes())
     if (not isinstance(catalog, dict) or type(catalog.get("version")) is not int or catalog["version"] < 0
             or not isinstance(catalog.get("packages"), dict)):
@@ -364,6 +382,14 @@ def read_catalog(state):
     if catalog.get("scope", "profile") not in ("profile", "system"):
         raise ValueError("invalid publisher scope")
     mirror_check.root_history(catalog.get("root_version", 1))
+    if "offline_root" in catalog:
+        # Release snapshots contain only the catalog and public tree.
+        keys = role_directory(publisher_state or state, catalog.get("root_version", 1))
+        if (keys / "root.pem").exists():
+            raise ValueError("unexpected root private key on the publisher")
+        if catalog["version"] or catalog["offline_root"] is not None:
+            if hashlib.sha256((keys / "root.json").read_bytes()).hexdigest() != catalog["offline_root"]:
+                raise ValueError("active root differs from offline approval")
     retired = catalog.get("withdrawn", {})
     if not isinstance(retired, dict) or retired.keys() & catalog["packages"].keys():
         raise ValueError("inconsistent withdrawal records")
@@ -462,7 +488,7 @@ def export(base, destination):
 
 
 def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(), rotate=False,
-            delegate=(), reclaim=(), extras_key=None, extras_metadata=None):
+            delegate=(), reclaim=(), extras_key=None, extras_metadata=None, signed_root=None, root_sha256=None):
     state, public = base / "private", base / "public"
     pool, metadata = public / "pool", public / "metadata"
     with (state / "publish.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=state) as work:
@@ -475,6 +501,14 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
             raise ValueError("change delegations separately on a profile mirror")
         if scope == "system":
             strict = True
+        if "offline_root" in catalog:
+            if not catalog["offline_root"]:
+                raise ValueError("run accept-root before publishing")
+            if rotate and signed_root is None:
+                raise ValueError("rotation requires an approved offline root")
+            strict = True
+        if (signed_root is None) != (root_sha256 is None) or (signed_root is not None and not rotate):
+            raise ValueError("supply --signed-root and --sha256 together for rotation")
         current = catalog.get("root_version", 1)
         keys = role_directory(state, current)
         if rotate:
@@ -543,9 +577,15 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
         # Stage the complete replacement before reserving the new generation.
         # Only catalog.json selects the active set of role keys.
         if rotate:
-            replacement = staged / "roles"
-            initialize_keys(replacement, ROLES, current + 1, keys)
-            keys = replacement
+            if signed_root is not None:
+                approved = mirror_keys.accept_root(state, current + 1, signed_root, root_sha256,
+                                                   adopt="offline_root" not in catalog)
+                catalog["offline_root"] = hashlib.sha256(approved.read_bytes()).hexdigest()
+                keys = approved.parent
+            else:
+                replacement = staged / "roles"
+                initialize_keys(replacement, ROLES, current + 1, keys)
+                keys = replacement
             current += 1
             catalog["root_version"] = current
         history = [(f"{v}.root", (role_directory(state, v) / "root.json").read_bytes())
@@ -563,7 +603,7 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
             name = mirror_check.archive_name(target)
             if (staged / name).exists() and not (pool / name).exists():
                 os.link(staged / name, pool / name)
-        if rotate:
+        if rotate and signed_root is None:
             destination = role_directory(state, current)
             if destination.exists() or destination.is_symlink():
                 raise ValueError("uncommitted role directory exists, inspect before retrying")
@@ -574,7 +614,7 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
         for name, data in documents:
             replace(metadata / (name + ".json"), data)
         if rotate:
-            root = destination / "root.json"
+            root = role_directory(state, current) / "root.json"
             print(f"Root version {current} at {root} SHA256 {hashlib.sha256(root.read_bytes()).hexdigest()}")
         print(f"Published generation {version} with {len(packages)} package(s) in {public}")
 
@@ -584,8 +624,19 @@ def main():
     parser.add_argument("--base", type=Path, default=HERE / "build")
     commands = parser.add_subparsers(dest="command", required=True)
     rotation = commands.add_parser("rotate-root", help="replace all four app metadata keys and publish a signed transition")
-    commands.add_parser("init", help="generate local development keys once").add_argument(
-        "--system", action="store_true", help="create a separate system-only publisher")
+    rotation.add_argument("--signed-root", type=Path, help="offline approval for the next root")
+    rotation.add_argument("--sha256", help="independently confirmed root approval fingerprint")
+    init = commands.add_parser("init", help="generate local development keys once")
+    init.add_argument("--system", action="store_true", help="create a separate system-only publisher")
+    init.add_argument("--offline-root", action="store_true", help="prepare an offline root request")
+    commands.add_parser("root-request", help="prepare or re-export a public root request")
+    sign = commands.add_parser("sign-root", help="approve a public request on a separate signer")
+    sign.add_argument("request", type=Path)
+    sign.add_argument("--sha256", required=True, help="independently confirmed request fingerprint")
+    sign.add_argument("--adopt", action="store_true", help="migrate an existing local-root publisher")
+    accept = commands.add_parser("accept-root", help="pin the signed initial root")
+    accept.add_argument("root", type=Path)
+    accept.add_argument("--sha256", required=True, help="independently confirmed root fingerprint")
     for name in ("hello", "postcard"):
         command = commands.add_parser(name, help=f"pack {name} from the cross-build")
         command.add_argument("--revision", type=int, default=1)
@@ -626,13 +677,20 @@ def main():
     args = parser.parse_args()
     base = args.base.resolve()
     if args.command == "init":
-        initialize(base, args.system)
+        initialize(base, args.system, args.offline_root)
+    elif args.command == "root-request":
+        request_root(base)
+    elif args.command == "sign-root":
+        mirror_keys.sign_root(base, args.request, args.sha256, args.adopt)
+    elif args.command == "accept-root":
+        accept_initial_root(base, args.root, args.sha256)
     elif args.command == "extras-init":
         extras_init(base, args.publisher)
     elif args.command == "sign-extras":
         sign_extras(base, args.generation, args.archives)
     elif args.command == "rotate-root":
-        publish(base, [], rotate=True, extras_key=args.extras_key, extras_metadata=args.extras_metadata)
+        publish(base, [], rotate=True, extras_key=args.extras_key, extras_metadata=args.extras_metadata,
+                signed_root=args.signed_root, root_sha256=args.sha256)
     elif args.command == "ca-init":
         initialize_keys(base / "private/ca", ROLES)
     elif args.command == "ca-publish":
@@ -672,5 +730,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, RepositoryError, subprocess.CalledProcessError) as error:
         sys.exit(f"repo: {error}")

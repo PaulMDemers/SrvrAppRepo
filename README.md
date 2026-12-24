@@ -26,9 +26,10 @@ make build
 .venv/bin/python repo.py serve --https
 ```
 
-Run `init` and `tls-init` once per mirror. For an existing mirror, run only
-`tls-init` to add HTTPS. The development keys and publisher state are in
-`build/private/`. Keep that directory private and backed up. Only
+Run `init` and `tls-init` once per mirror. To separate the root key before
+first publication, see [offline root custody](#keep-the-catalog-root-key-offline).
+For an existing mirror, run only `tls-init` to add HTTPS. The development
+keys and publisher state are in `build/private/`. Keep that directory private and backed up. Only
 `build/public/` belongs on a static server. The demonstration server binds
 to loopback on port 8443 for HTTPS. Stop it with Ctrl+C. Use `--base /path` before
 a subcommand for a separate mirror. All generated files under `build/` and
@@ -396,10 +397,101 @@ require a new download. Refresh and cache again before disconnecting.
 `cache --list` shows stored hashes and sizes. `cache --clean` drops these
 downloads, preserving catalog pins and installed and rollback generations.
 
+### Keep the catalog root key offline
+
+For a new profile mirror use `init --offline-root` in place of `init`.
+Add `--system` for a separate system mirror. Use a dedicated offline
+machine and signer directory **per mirror** with the same checkout and
+Python dependencies. The signer needs no SrvrOS build. Verify its clock.
+Protect its storage and backups. Private keys are unencrypted PEM files
+with mode 0600. The offline key authorizes metadata roles. The publisher
+keeps the package, targets, snapshot and timestamp keys. Delegated signing,
+TLS and CA updates keep their own keys.
+
+On the publisher, prepare the public request in `build/request-1.json`.
+
+```sh
+.venv/bin/python repo.py init --offline-root
+```
+
+Transfer only the request to the signer. Confirm the mirror identity,
+version and the **request** SHA-256 with the publisher over a separate
+authenticated channel. Use that value for `REQUEST_SHA256`. Never take the
+expected digest from the copy being checked. On the offline machine run
+
+```sh
+.venv/bin/python repo.py --base /secure/authority sign-root request-1.json --sha256 "$REQUEST_SHA256"
+```
+
+Back up the signer state before releasing the approval. Return only
+`/secure/authority/1.root.json`. Independently confirm its SHA-256 with
+the signer and use it for `APPROVAL_SHA256`. On the publisher run
+
+```sh
+.venv/bin/python repo.py accept-root 1.root.json --sha256 "$APPROVAL_SHA256"
+.venv/bin/python repo.py hello
+.venv/bin/python repo.py publish build/hello-1.0.0-1.srvpkg
+.venv/bin/python repo.py check
+```
+
+Distribute the checked public root through a trusted channel. The
+publisher now enforces strict publication checks. Routine publications
+do not need the offline signer.
+
+#### Rotate or migrate
+
+Rotate before the one-year root expiry. The following example starts
+with version 1. Use the next root version printed by `root-request`
+and fresh, independently confirmed digests for every exchange.
+
+```sh
+# Publisher. Back up private/ including the prepared keys.
+.venv/bin/python repo.py root-request
+# Offline signer. Review request-2.json, sign, then back up the new state.
+.venv/bin/python repo.py --base /secure/authority sign-root request-2.json --sha256 "$REQUEST_SHA256"
+# Publisher. Verify the returned approval and both root signatures.
+.venv/bin/python repo.py rotate-root --signed-root 2.root.json --sha256 "$APPROVAL_SHA256"
+.venv/bin/python repo.py check
+```
+
+The active keys stay in use while the request is pending. The signer
+creates a new root key and signs the transition with both old and new
+keys. If using an external extras signer, supply `--extras-metadata`
+for the new catalog generation as on any other publication.
+
+To **migrate an existing locally signed mirror**, follow the rotation
+steps with a fresh signer and add `--adopt` to the first `sign-root` only.
+The old local root key must still be available. The publisher adds the
+previous signature during rotation. Distribute the **final** public root
+and fingerprint from the publisher. They differ from the single-signature
+approval. After verification, securely retire the old local private keys.
+Follow the client rotation steps below.
+
+#### Recover an interrupted exchange
+
+- Back up both private directories separately after each change. Retain
+  the complete public root chain. Restore the latest signer state to an
+  isolated machine if needed. Check the active version and fingerprint
+  against independent records before signing. A stale backup can create
+  conflicting authorities for one version.
+- Repeat `root-request` or `sign-root` with the same request to recover a
+  lost export before activation. The signer refuses a different request
+  at an approved version. Restore the prepared publisher keys from backup
+  if lost. Never regenerate keys for an approved request.
+- Check `private/catalog.json` after an interruption. If `root_version`
+  (default 1) has not advanced, repeat the same rotation. If already
+  advanced, run `check`. For an incomplete publication, run
+  `publish --strict` with fresh extras metadata if required, then `check`.
+  This reserves a higher catalog generation under the approved root.
+- With neither the current root key nor a trusted backup, stop signing.
+  A new trust anchor requires independent distribution and client
+  re-enrollment. `--adopt` cannot recover a missing prior signature.
+
 ### Rotate catalog signing keys
 
-Start with a published catalog that passes strict package and dependency
-checks. Back up the private state securely. On the publisher run
+For the default local signer, start with a published catalog that passes
+strict package and dependency checks. Back up the private state securely.
+On the publisher run
 
 ```sh
 .venv/bin/python repo.py rotate-root
@@ -1226,5 +1318,5 @@ that choice with the catalog and refuses subsequent HTTP downgrades. For older l
 resolves exact pins and bounded ranges within a limit of 16 downloads and 64 MiB of
 expanded archives. One terminating `extras` delegation is supported for
 profile packages. Nested delegations and wildcard paths are unsupported.
-The development publisher keeps the top-level roles on one host. Separate key custody,
-trusted time and an operational key recovery procedure are prerequisites for public operation.
+Offline root custody is optional. Public operation still requires trusted
+time, protected storage and tested site-specific recovery procedures.
