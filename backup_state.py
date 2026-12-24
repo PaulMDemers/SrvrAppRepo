@@ -193,3 +193,76 @@ def health(records, now, report, max_backup_hours, max_drill_hours):
             alerts.append(alert(code + "-clock-ahead", "backup"))
         elif age > timedelta(hours=limit):
             alerts.append(alert(code + "-stale", "backup"))
+
+
+OFFSITE_STATUS = "offsite-drill.json"
+
+
+def offsite_status(path):
+    """Read only the recovery host's bounded status, never its identity or scratch data."""
+    if not private_path(path.parent, directory=True):
+        return None
+    job = read(path)
+    if job is None:
+        return None
+    if (not re.fullmatch("[0-9a-f]{64}", str(job.get("publisher_sha256")))
+            or not re.fullmatch("[0-9a-f]{32}", str(job.get("target")))
+            or job.get("status") not in ("running", "failed", "ok")
+            or job.get("phase") not in ("selection", "restore", "validation", "complete")
+            or ("retrying" in job and (job["retrying"] is not True or job["status"] != "running"))
+            or (job["status"] == "ok") != (job["phase"] == "complete")
+            or type(job.get("interval_hours")) is not int or not 1 <= job["interval_hours"] <= 87600):
+        raise ValueError("invalid off-site drill status")
+    attempted = timestamp(job.get("attempted_at"))
+    success = job.get("last_success")
+    if success is None and job["status"] != "ok":
+        return job
+    if (not isinstance(success, dict) or not SNAPSHOT.fullmatch(str(success.get("id")))
+            or not re.fullmatch("[0-9a-f]{64}", str(success.get("encrypted_sha256")))
+            or type(success.get("reserved_generation")) is not int or not 1 <= success["reserved_generation"] <= 2147483647
+            or type(success.get("expired")) is not bool):
+        raise ValueError("invalid off-site drill result")
+    completed = timestamp(success.get("timestamp"))
+    if ((job["status"] == "ok" and completed < attempted)
+            or (job["status"] != "ok" and completed > attempted)
+            or snapshot_id(completed) < success["id"]):
+        raise ValueError("inconsistent off-site drill times")
+    return job
+
+
+def offsite_health(directory, path, now, report, max_hours):
+    alerts = report["alerts"]
+    job = offsite_status(path)
+    if job is None:
+        alerts.append(alert("offsite-drill-missing", "backup"))
+        return
+    state = load(directory, report["publisher_sha256"])
+    config = state.get("replication") if state else None
+    if (not config or not config.get("latest") or job["publisher_sha256"] != report["publisher_sha256"]
+            or job["target"] != config["target"]):
+        raise ValueError("off-site drill belongs to another series")
+    summary = report["offsite_drill"] = dict(status=job["status"], phase=job["phase"])
+    elapsed = now - timestamp(job["attempted_at"])
+    if job["status"] == "failed" or job.get("retrying"):
+        alerts.append(alert("offsite-drill-failed", "backup"))
+    if job["status"] == "running" and elapsed > timedelta(hours=6):
+        alerts.append(alert("offsite-drill-stalled", "backup"))
+    elif job["status"] == "running" and not job.get("last_success") and not job.get("retrying"):
+        alerts.append(alert("offsite-drill-pending", "backup", "warning"))
+    success = job.get("last_success")
+    if success:
+        name = success["id"]
+        receipt = replica_receipt(directory / ("replica-" + name + ".json"))
+        if (not config["first"] <= name <= config["latest"] or receipt["id"] != name
+                or receipt["publisher_sha256"] != job["publisher_sha256"]
+                or any(receipt[k] != config[k] for k in ("target", "recipient"))
+                or any(receipt[k] != success[k] for k in ("encrypted_sha256", "reserved_generation"))):
+            raise ValueError("off-site drill receipt mismatch")
+        age = now - timestamp(success["timestamp"])
+        summary.update(id=name, age_seconds=int(age.total_seconds()), reserved_generation=success["reserved_generation"])
+        if age > timedelta(hours=max_hours):
+            alerts.append(alert("offsite-drill-stale", "backup"))
+        if success["expired"]:
+            alerts.append(alert("offsite-drill-metadata-expired", "backup", "warning"))
+    if elapsed < timedelta(0) or (success and age < timedelta(0)):
+        alerts.append(alert("offsite-drill-clock-ahead", "backup"))

@@ -531,7 +531,8 @@ def health_channels(base, store, publisher, report, now, required, warn_hours, r
 
 def health_report(base, store, *, required=(), warn_hours=8, root_warn_days=30, full=False,
                   max_worker_age=None, results=None, started=None, backup_records=None,
-                  max_backup_hours=30, max_drill_hours=30):
+                  max_backup_hours=30, max_drill_hours=30, offsite_drill_status=None,
+                  max_offsite_drill_hours=174):
     """Inspect the local store without publishing. Only a monitored worker records a heartbeat."""
     base, store = base.resolve(), store.resolve()
     alerts = []
@@ -569,6 +570,12 @@ def health_report(base, store, *, required=(), warn_hours=8, root_warn_days=30, 
                     backup_state.health(backup_records, now, report, max_backup_hours, max_drill_hours)
                 except RELEASE_ERRORS:
                     alerts.append(monitor.alert("backup-record-invalid", "backup"))
+                if offsite_drill_status is not None:
+                    try:
+                        backup_state.offsite_health(backup_records, offsite_drill_status, now, report,
+                                                    max_offsite_drill_hours)
+                    except RELEASE_ERRORS:
+                        alerts.append(monitor.alert("offsite-drill-record-invalid", "backup"))
             report["status"] = monitor.status(alerts)
             if results is not None:
                 if started is not None:
@@ -614,7 +621,9 @@ def renewal_worker(args, store, policy):
                                    warn_hours=args.warn_hours or 8, root_warn_days=args.root_warn_days or 30,
                                    results=results, started=started, backup_records=args.backup_records,
                                    max_backup_hours=args.max_backup_age_hours or 30,
-                                   max_drill_hours=args.max_drill_age_hours or 30)
+                                   max_drill_hours=args.max_drill_age_hours or 30,
+                                   offsite_drill_status=args.offsite_drill_status,
+                                   max_offsite_drill_hours=args.max_offsite_drill_age_hours or 174)
             results["monitor"] = health
             if "storage" in health:
                 results["storage"] = health["storage"]
@@ -670,6 +679,8 @@ def main():
         command.add_argument("--backup-records", type=Path, help="check the separate scheduled backup records")
         command.add_argument("--max-backup-age-hours", type=int, help="maximum age of a verified backup (default 30)")
         command.add_argument("--max-drill-age-hours", type=int, help="maximum age of a successful restore drill (default 30)")
+        command.add_argument("--offsite-drill-status", type=Path, help="trusted recovery host status file")
+        command.add_argument("--max-offsite-drill-age-hours", type=int, help="maximum off-site drill age (default 174)")
         command.add_argument("--require-channel", action="append", choices=CHANNELS,
                              help="treat an absent channel as an error, repeatable")
         command.add_argument("--warn-hours", type=int, help="warn before active metadata expires (default 8)")
@@ -687,6 +698,11 @@ def main():
     args = parser.parse_args()
     store = args.store or args.base / "releases"
     if args.action in ("health", "renew-due"):
+        if args.offsite_drill_status is not None and args.backup_records is None:
+            parser.error("--offsite-drill-status requires --backup-records")
+        if args.max_offsite_drill_age_hours is not None and (
+                args.offsite_drill_status is None or not 1 <= args.max_offsite_drill_age_hours <= 87600):
+            parser.error("use --offsite-drill-status and 1..87600 hours for the off-site drill age")
         for limit in (args.max_backup_age_hours, args.max_drill_age_hours):
             if limit is not None and (args.backup_records is None or not 1 <= limit <= 87600):
                 parser.error("backup age limits require --backup-records and 1..87600 hours")
@@ -701,7 +717,9 @@ def main():
                                    warn_hours=args.warn_hours or 8, root_warn_days=args.root_warn_days or 30,
                                    max_worker_age=args.max_worker_age_minutes, backup_records=args.backup_records,
                                    max_backup_hours=args.max_backup_age_hours or 30,
-                                   max_drill_hours=args.max_drill_age_hours or 30)
+                                   max_drill_hours=args.max_drill_age_hours or 30,
+                                   offsite_drill_status=args.offsite_drill_status,
+                                   max_offsite_drill_hours=args.max_offsite_drill_age_hours or 174)
             print(json.dumps(result, sort_keys=True))
             return int(result["status"] == "error")
         if not args.monitor and (args.require_channel or args.warn_hours or args.root_warn_days or args.backup_records):
