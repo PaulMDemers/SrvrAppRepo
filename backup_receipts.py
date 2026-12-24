@@ -146,12 +146,11 @@ def commit(directory, packet, public, now, *, incoming, source=None):
     return "published" if source is not None else "received"
 
 
-def publish(directory, key_dir, outbox, *, trust_dir=None):
-    transfer.separate(directory, key_dir, outbox)
-    key = transfer.signing_key(key_dir, KEY)
+def publish(directory, key_dir, outbox, *, trust_dir=None, keyring_dir=None):
+    require((key_dir is None) != (keyring_dir is None), "choose one signing key source")
+    transfer.separate(directory, key_dir or keyring_dir, outbox)
     with transfer.locked(directory), transfer.locked(outbox):
-        public = key.public_key().public_bytes_raw().hex()
-        pin = trust.signing_pin(trust_dir, CHANNEL, outbox, public)
+        key, public, pin = trust.signing_material(trust_dir, CHANNEL, outbox, KEY, key_dir, keyring_dir)
         now = utcnow()
         payload = inventory(directory, now)
         packet = transfer.sign(DOMAIN, payload, key)
@@ -181,7 +180,9 @@ def main():
     commands.add_parser("keygen").add_argument("key_dir", type=Path)
     send = commands.add_parser("publish", allow_abbrev=False)
     send.add_argument("--records", type=Path, required=True)
-    send.add_argument("--key-dir", type=Path, required=True)
+    keys = send.add_mutually_exclusive_group(required=True)
+    keys.add_argument("--key-dir", type=Path)
+    keys.add_argument("--keyring-dir", type=Path, help="private directories named by the active public pin")
     send.add_argument("--outbox", type=Path, required=True)
     send.add_argument("--trust-dir", type=Path, help="local signing policy directory")
     get = commands.add_parser("receive", allow_abbrev=False)
@@ -202,6 +203,8 @@ def main():
     if args.action == "keygen":
         print(json.dumps(transfer.keygen(args.key_dir, KEY)))
         return 0
+    if args.action == "publish" and args.keyring_dir and not args.trust_dir:
+        parser.error("--keyring-dir requires --trust-dir")
     if args.every_minutes is not None and not 1 <= args.every_minutes <= 10080:
         parser.error("invalid polling interval")
     if args.action == "receive" and ((args.ca_file and not args.url) or not trust.valid_pin(args.public_key)
@@ -211,7 +214,8 @@ def main():
     while True:
         try:
             if args.action == "publish":
-                result = publish(args.records, args.key_dir, args.outbox, trust_dir=args.trust_dir)
+                result = publish(args.records, args.key_dir, args.outbox, trust_dir=args.trust_dir,
+                                 keyring_dir=args.keyring_dir)
             else:
                 result = receive(args.destination, args.public_key, args.publisher_sha256, args.target,
                                  url=args.url, ca_file=args.ca_file, inbox=args.inbox, max_minutes=args.max_age_minutes)

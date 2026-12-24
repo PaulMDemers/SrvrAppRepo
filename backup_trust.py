@@ -2,6 +2,7 @@
 """Manage a local transfer pin set, separately for each channel and endpoint."""
 import argparse
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +15,8 @@ from backup_transfer import PUBLIC, require
 from release_monitor import private_path
 
 POLICY = "transfer-trust.json"
+MAX_POLICY_AGE = timedelta(hours=1)
+KEY_FIELDS = ("active", "staged", "retired", "revoked")
 
 
 @dataclass(frozen=True)
@@ -51,22 +54,42 @@ def require_unmanaged(endpoint, channel):
     require(not private_path(marker(endpoint, channel)), "enrolled endpoint requires a trust directory")
 
 
+def key_history(policy):
+    require("active" in policy and "staged" in policy
+            and isinstance(policy.get("retired"), list) and isinstance(policy.get("revoked"), list),
+            "invalid transfer key set")
+    keys = [k for k in (policy["active"], policy["staged"]) if k is not None]
+    keys += policy["retired"] + policy["revoked"]
+    require(keys and all(is_key(k) for k in keys) and len(set(keys)) == len(keys), "invalid transfer key history")
+    return set(keys)
+
+
+def distribution_current(policy):
+    if "distribution" not in policy:
+        return True
+    age = datetime.now(timezone.utc) - records.timestamp(policy["distribution"]["issued_at"])
+    return timedelta(0) <= age < MAX_POLICY_AGE
+
+
 def load(directory, channel, endpoint=None):
     require(private_path(directory, directory=True), "missing private transfer trust directory")
     policy = records.read(directory / POLICY)
     require(policy and policy.get("channel") == channel.name and is_key(policy.get("enrollment"))
             and isinstance(policy.get("endpoint"), str) and Path(policy["endpoint"]).is_absolute()
             and type(policy.get("revision")) is int and policy["revision"] > 0
-            and "active" in policy and "staged" in policy and type(policy.get("established")) is bool
-            and isinstance(policy.get("retired"), list) and isinstance(policy.get("revoked"), list),
+            and type(policy.get("established")) is bool,
             "invalid transfer trust policy or channel")
     if endpoint is not None:
         require(str(endpoint.resolve()) == policy["endpoint"], "wrong transfer trust endpoint")
         require(records.read(marker(endpoint, channel)) == dict(schema=1, enrollment=policy["enrollment"]),
                 "missing or mismatched transfer enrollment")
-    keys = [k for k in (policy["active"], policy["staged"]) if k is not None]
-    keys += policy["retired"] + policy["revoked"]
-    require(keys and all(is_key(k) for k in keys) and len(set(keys)) == len(keys), "invalid transfer key history")
+    keys = key_history(policy)
+    if "distribution" in policy:
+        feed = policy["distribution"]
+        require(isinstance(feed, dict) and is_key(feed.get("authority")) and feed["authority"] not in keys
+                and is_key(feed.get("stream")) and is_key(feed.get("digest"))
+                and type(feed.get("revision")) is int and feed["revision"] > 0, "invalid distribution state")
+        records.timestamp(feed.get("issued_at"))
     checkpoint = policy.get("checkpoint")
     if checkpoint is not None:
         require(isinstance(checkpoint, dict) and is_key(checkpoint.get("digest"))
@@ -77,7 +100,9 @@ def load(directory, channel, endpoint=None):
 def signer(policy, packet, *, previous=False):
     """Only the exact local pre-rotation packet can serve as a retired ordering checkpoint."""
     channel = CHANNELS[policy["channel"]]
-    keys = [policy["active"], policy["staged"]] if policy["active"] else []
+    if not previous:
+        require(distribution_current(policy), "transfer key policy is not current")
+    keys = [policy["active"], policy["staged"]] if policy["active"] or previous else []
     checkpoint = policy.get("checkpoint")
     if previous and checkpoint and fingerprint(packet) == checkpoint["digest"]:
         keys.append(checkpoint["key"])
@@ -98,13 +123,24 @@ def current_key(pin, channel, endpoint, packet):
     return pin
 
 
-def signing_pin(trust_dir, channel, endpoint, public):
+def signing_material(trust_dir, channel, endpoint, filename, key_dir, keyring_dir):
+    """Select only the active private key while holding the outbox lock."""
     if trust_dir is None:
         require_unmanaged(endpoint, channel)
-        return public
-    policy = load(trust_dir, channel, endpoint)
-    require(policy["active"] == public, "private signing key is not active")
-    return trust_dir
+        require(keyring_dir is None, "a keyring requires a trust directory")
+    else:
+        policy = load(trust_dir, channel, endpoint)
+        require(distribution_current(policy), "transfer key policy is not current")
+        require(policy["active"], "no active private signing key")
+        if keyring_dir is not None:
+            transfer.separate(trust_dir, keyring_dir)
+            require(private_path(keyring_dir, directory=True), "expected a private keyring")
+            key_dir = keyring_dir / policy["active"]
+    key = transfer.signing_key(key_dir, filename)
+    public = key.public_key().public_bytes_raw().hex()
+    if trust_dir is not None:
+        require(policy["active"] == public, "private signing key is not active")
+    return key, public, trust_dir or public
 
 
 def previous_key(pin, channel, endpoint, packet, incoming):
@@ -155,6 +191,8 @@ def show(directory, channel):
     endpoint = Path(load(directory, channel)["endpoint"])
     with transfer.locked(endpoint):
         policy = load(directory, channel, endpoint)
+        if "distribution" in policy:
+            policy["distribution_current"] = distribution_current(policy)
         try:
             packet = records.read(endpoint / channel.packet)
             if packet is None:
@@ -165,50 +203,60 @@ def show(directory, channel):
         return dict(policy, packet_status="signed", packet_key=key)
 
 
-def update(directory, channel, action, public):
+def change_keys(policy, action, public):
+    """Compute a key transition for a local endpoint or distribution authority."""
     require(is_key(public), "invalid transfer pin")
+    active, staged = policy["active"], policy["staged"]
+    keys = dict(active=active, staged=staged, retired=list(policy["retired"]), revoked=list(policy["revoked"]))
+    if action == "stage":
+        require(not staged, "a successor is already staged")
+        require(public not in key_history(policy), "cannot reuse an active, retired or revoked key")
+        keys["staged"] = public
+    elif action == "activate":
+        require(staged == public, "activate the staged key by its full pin")
+        if active:
+            keys["retired"].append(active)
+        keys.update(active=public, staged=None)
+    elif action == "revoke":
+        require(public in (active, staged) or public in keys["retired"], "unknown or already revoked pin")
+        if public == active:
+            keys["active"] = None
+        elif public == staged:
+            keys["staged"] = None
+        else:
+            keys["retired"].remove(public)
+        keys["revoked"].append(public)
+    else:
+        raise ValueError("unknown transfer trust action")
+    return keys
+
+
+def replace_keys(policy, channel, endpoint, keys, *, emergency=False):
+    """Keep the old ordering checkpoint when a live pin leaves the set."""
+    departing = {policy["active"], policy["staged"]} - {None, keys["active"], keys["staged"]}
+    if departing:
+        try:
+            packet = records.read(endpoint / channel.packet)
+            require(packet is not None or not policy["established"], "missing transfer ordering checkpoint")
+            if packet is not None:
+                old = signer(policy, packet, previous=True)
+                if old in departing:
+                    policy["checkpoint"] = dict(key=old, digest=fingerprint(packet))
+        except transfer.ERRORS:
+            # Damaged local data must never prevent emergency revocation.
+            if not emergency:
+                raise
+    policy.update(keys)
+    policy["revision"] += 1
+
+
+def update(directory, channel, action, public):
     endpoint = Path(load(directory, channel)["endpoint"])
     with transfer.locked(endpoint):
         policy = load(directory, channel, endpoint)
-        active, staged = policy["active"], policy["staged"]
-        if action == "stage":
-            require(not staged, "a successor is already staged")
-            require(public != active and public not in policy["revoked"] + policy["retired"],
-                    "cannot reuse an active, retired or revoked key")
-            policy["staged"] = public
-        elif action in ("activate", "revoke"):
-            if action == "activate":
-                require(staged == public, "activate the staged key by its full pin")
-                departing = active
-            else:
-                require(public in (active, staged) or public in policy["retired"], "unknown or already revoked pin")
-                departing = public
-            # Retain only a digest of the old packet for progress comparisons.
-            # Damaged local data must never prevent emergency revocation.
-            if departing and departing in (active, staged):
-                try:
-                    packet = records.read(endpoint / channel.packet)
-                    require(packet is not None or not policy["established"], "missing transfer ordering checkpoint")
-                    if packet is not None and signer(policy, packet, previous=True) == departing:
-                        policy["checkpoint"] = dict(key=departing, digest=fingerprint(packet))
-                except transfer.ERRORS:
-                    if action != "revoke":
-                        raise
-            if action == "activate":
-                if active:
-                    policy["retired"].append(active)
-                policy.update(active=public, staged=None)
-            else:
-                if public == active:
-                    policy["active"] = None
-                elif public == staged:
-                    policy["staged"] = None
-                else:
-                    policy["retired"].remove(public)
-                policy["revoked"].append(public)
-        else:
-            raise ValueError("unknown transfer trust action")
-        policy["revision"] += 1
+        require("distribution" not in policy or action == "revoke", "change keys at the distribution authority")
+        keys = change_keys(policy, action, public)
+        replace_keys(policy, channel, endpoint, keys, emergency=action == "revoke")
         records.save(directory / POLICY, policy)
         return policy
 

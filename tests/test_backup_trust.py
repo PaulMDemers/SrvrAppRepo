@@ -15,7 +15,7 @@ import backup_transfer as transfer
 import backup_trust as trust
 
 
-class TrustTest(unittest.TestCase):
+class TransferFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -81,6 +81,8 @@ class TrustTest(unittest.TestCase):
     def change(self, directory, action, key):
         return trust.update(directory, self.channel, action, key)
 
+
+class TrustTest(TransferFixture):
     def test_planned_handoff_and_no_switch_back(self):
         for module in (status, receipts):
             with self.subTest(module=module.__name__):
