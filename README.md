@@ -670,7 +670,13 @@ inventory or drill history. Each host keeps a separate local policy per
 channel. Stage the replacement public key on the receiver first, switch
 the sender, then confirm the received signature before retiring the old
 key. For suspected compromise, revoke the key on each host immediately.
-Policies and private keys never travel in signed packets.
+Transfer packets contain no private keys or local trust settings.
+
+For multiple hosts, [distribute public keys and revocations](docs/disaster-recovery.md#distribute-transfer-keys-across-hosts)
+from an independently pinned authority. Each endpoint can poll HTTPS or
+a private mounted exchange. A sender using a local keyring automatically
+selects a preprovisioned key on activation. Signed policies expire after
+one hour, so run renewal and synchronization workers before relying on them.
 
 ### Development certificates
 

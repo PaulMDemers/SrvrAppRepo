@@ -725,8 +725,9 @@ exchange. Resume the workers with the following changes.
 | `release.py health` and `renew-due --monitor` | Keep `--offsite-drill-status` and replace `--offsite-drill-key` with `--offsite-drill-trust-dir "$trust"` on the publisher. |
 
 The updated commands refuse single-key operation on enrolled endpoints.
-Policies are local. Apply changes separately to each host, including
-standby receivers. A host still running older software or using a separate
+By default, apply changes separately to each host, including standby
+receivers. To automate this, [enroll endpoints in distribution](#distribute-transfer-keys-across-hosts)
+and manage rotation at the authority. A host still running older software or using a separate
 single-key configuration will not learn about revocation.
 
 **Planned handoff**
@@ -783,6 +784,109 @@ repeat the restore drill and check publisher health. The exact previous
 packet can still serve as a checkpoint for ordering checks. It cannot
 authorize recovery or establish health under a revoked key. If the file is
 missing or damaged, investigate and recover trusted state before retrying.
+
+### Distribute transfer keys across hosts
+
+Use one independently provisioned authority and policy stream per channel
+and deployment. Each sender and receiver needs the [local enrollment](#rotate-and-revoke-transfer-signing-keys)
+above. Start when they agree on the same active pin and there is no staged
+successor. Keep every private transfer key on its sender. Only the authority
+can sign the public key list. It cannot use its own authority key as a
+transfer signer.
+
+**Publish the policy.** On the authority host set `CURRENT` to the verified
+active transfer public key. Use separate private paths for each channel.
+The example below uses `receipts`. Repeat for `status` with its own keys.
+
+```sh
+channel=receipts
+keys=/secure/receipts-authority
+policies=/secure/receipts-policies
+mkdir -m 700 "$policies"
+.venv/bin/python backup_distribution.py keygen "$keys"
+.venv/bin/python backup_distribution.py init "$channel" "$policies" \
+    --key-dir "$keys" --public-key "$CURRENT"
+.venv/bin/python backup_distribution.py renew "$channel" "$policies" \
+    --key-dir "$keys" --every-minutes 15
+```
+
+Run the last command under supervision. The private policy file is the
+authority's durable revision history. Keep it protected across restarts.
+Expose only its current signed contents through a read-only HTTPS endpoint
+or copy the file atomically to an owner-only mounted exchange. Use
+`receipts-keys.signed.json` or `status-keys.signed.json`. Never let the
+exchange write back to the authority. Each renewal signs a new revision
+even when the key set stays the same.
+
+**Enroll each endpoint.** Deliver the `authority`, `stream` and current
+`revision` from the authority command output independently of the exchange
+as `AUTHORITY`, `STREAM` and `FLOOR`. Set `trust` to the existing local
+trust directory for this channel and `URL` to the full signed file URL.
+The first command pins the authority and applies its verified snapshot
+in one local update. The second runs continuously.
+
+```sh
+.venv/bin/python backup_distribution.py enroll "$channel" "$trust" \
+    --authority-key "$AUTHORITY" --stream "$STREAM" --min-revision "$FLOOR" --url "$URL"
+.venv/bin/python backup_distribution.py sync "$channel" "$trust" \
+    --url "$URL" --every-minutes 2
+```
+
+Add `--ca-file FILE` to both commands for a private CA or replace
+`--url "$URL"` with `--inbox DIR` for a private mount. Omit
+`--every-minutes` for a single renewal or sync. Monitor JSON output and
+exit status. A failed poll retries on the next interval. Older revisions,
+conflicting copies and invalid signatures leave the previous policy intact.
+A receiver that misses several revisions can catch up from one snapshot.
+
+**Rotate at the authority.** On the sender, optionally replace
+`--key-dir` with `--keyring-dir "$ring"` on the existing `publish` worker.
+Keep `--trust-dir`. Use a private directory (0700) with one private key
+directory per full public pin, such as `$ring/$CURRENT/receipt-signing.pem`.
+Generate the next key on the sender with the channel's `keygen` command
+and place its directory at `$ring/$NEXT`. Verify `NEXT` independently
+before using it on the authority host.
+
+```sh
+.venv/bin/python backup_distribution.py stage "$channel" "$policies" \
+    --key-dir "$keys" --public-key "$NEXT"
+```
+
+Check `backup_trust.py show "$channel" "$trust"` on the hosts. Confirm
+`staged` equals `NEXT`, `distribution_current` is true and
+`distribution.revision` has reached the stage revision. Then activate.
+
+```sh
+.venv/bin/python backup_distribution.py activate "$channel" "$policies" \
+    --key-dir "$keys" --public-key "$NEXT"
+```
+
+The keyring worker selects the active key on every pass. A missing or
+mismatched key stops that pass. A worker using a fixed `--key-dir` must
+be restarted with the replacement directory. Hosts poll independently.
+A receiver can reject the old packet between activation and the next
+delivery. Check `packet_key`, delivery age and drill health after cutover.
+
+**Revoke immediately.** Stop affected jobs and run on the authority host
+
+```sh
+.venv/bin/python backup_distribution.py revoke "$channel" "$policies" \
+    --key-dir "$keys" --public-key "$SUSPECT"
+```
+
+Run a one-shot sync on reachable hosts and confirm the revocation. Use
+local `backup_trust.py revoke` for immediate containment, including on
+isolated hosts. Sync preserves local revocations. Follow the emergency
+investigation procedure above before staging and activating a fresh key.
+For an authority compromise, isolate the stream and stop the workers.
+Authority replacement requires independent provisioning.
+
+**Outages.** Revocation takes effect on each host at successful sync.
+An isolated host can continue using its cached policy until one hour
+after the signed issue time. An expired or future policy blocks signing,
+receiving and live verification, including recovery and health checks.
+Restore clock synchronization, renewal and delivery, then confirm a fresh
+revision. Keep the policy and ordering records intact throughout recovery.
 
 ## Restore and cut over
 
