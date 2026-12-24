@@ -16,6 +16,7 @@ import tempfile
 import time
 
 import mirror_check
+import release_monitor as monitor
 import release_storage as storage
 import repo
 
@@ -111,7 +112,7 @@ def locked_store(base, store, action):
     require(store != base and not any(store.is_relative_to((base / name).resolve())
                                       for name in ("private", "public")), "choose a separate release store")
     state = base / "private"
-    read_only = action in ("gc", "storage")
+    read_only = action in ("gc", "storage", "health")
     if read_only:
         require(store.is_dir() and not (store / ".lock").is_symlink() and (store / ".lock").is_file(),
                 "expected an initialized release store")
@@ -476,15 +477,111 @@ def storage_report(base, store, *, details=False, changes=None, reset=False):
         return storage.report(store, publisher, active, policy, details=details)
 
 
+def health_channels(base, store, publisher, report, now, required, warn_hours, root_warn_days, full):
+    """Check each active selection independently, verifying shared generations once."""
+    active, checked = {}, {}
+    alerts = report["alerts"]
+    for name in CHANNELS:
+        try:
+            n = channel_generation(store / name)
+            active[name] = n
+            if not n:
+                report["channels"][name] = dict(status="unconfigured")
+                if name in required:
+                    alerts.append(monitor.alert("channel-missing", name))
+                continue
+            require(n <= publisher.get("reserved_version", publisher["version"]), "unreserved generation")
+            if n not in checked:
+                directory = store / f"generation-{n}"
+                catalog = release_catalog(base, directory, n)
+                require(catalog.get("scope", "profile") == report["scope"], "channel scope changed")
+                info, targets = verify_metadata(base, directory / "public", catalog, 0)
+                if full:
+                    repo.check_packages(base / "private", directory / "public/pool", targets, scope=info["scope"])
+                root = repo.role_directory(base / "private", info["root_version"]) / "root.json"
+                root_expiry = repo.Metadata.from_bytes(root.read_bytes()).signed.expires
+                checked[n] = dict(info, root_expires=root_expiry.isoformat())
+            require(channel_generation(store / name) == n, "channel changed during verification")
+            info = checked[n]
+            warnings = []
+            if datetime.fromisoformat(info["expires"]) <= now + timedelta(hours=warn_hours):
+                warnings.append("metadata-expiring")
+            if datetime.fromisoformat(info["root_expires"]) <= now + timedelta(days=root_warn_days):
+                warnings.append("root-expiring")
+            if info["root_version"] != publisher.get("root_version", 1):
+                warnings.append("root-behind")
+            alerts.extend(monitor.alert(code, name, "warning") for code in warnings)
+            report["channels"][name] = dict(info, status="warning" if warnings else "ok")
+        except RELEASE_ERRORS as error:
+            code = "metadata-expired" if str(error).startswith("expired ") else "channel-invalid"
+            report["channels"][name] = dict(status="error", reason=code, generation=active.get(name))
+            alerts.append(monitor.alert(code, name))
+    if len(active) == len(CHANNELS) and not any(active.values()):
+        alerts.append(monitor.alert("no-active-channels", "store"))
+    return active
+
+
+def health_report(base, store, *, required=(), warn_hours=8, root_warn_days=30, full=False,
+                  max_worker_age=None, results=None, started=None):
+    """Inspect the local store without publishing. Only a monitored worker records a heartbeat."""
+    base, store = base.resolve(), store.resolve()
+    alerts = []
+    report = dict(schema=1, event="health" if results is None else "renewal-pass",
+                  channels={}, alerts=alerts, full=full)
+    if results is not None:
+        report["operations"] = monitor.operations(results)
+        for name, item in results.items():
+            if item["status"] == "error":
+                alerts.append(monitor.alert("collection-failed" if name == "gc" else "renewal-failed", name))
+    try:
+        with locked_store(base, store, "health") as (publisher, identity):
+            now = datetime.now(timezone.utc)
+            report.update(timestamp=now.isoformat(), scope=identity["scope"], publisher_sha256=identity["publisher"])
+            active = health_channels(base, store, publisher, report, now, required, warn_hours, root_warn_days, full)
+            try:
+                policy = storage.load(store) or storage.DEFAULTS
+                usage = storage.report(store, publisher, active, policy)
+                report["storage"] = usage
+                for code in usage["warnings"]:
+                    severity = "error" if code in ("store-limit", "free-space-reserve") else "warning"
+                    alerts.append(monitor.alert(code, "storage", severity))
+                if usage["pending_bytes"]:
+                    alerts.append(monitor.alert("collection-pending", "gc", "warning"))
+            except RELEASE_ERRORS:
+                report["storage"] = dict(status="error")
+                alerts.append(monitor.alert("storage-unavailable", "storage"))
+            if max_worker_age is not None:
+                try:
+                    monitor.heartbeat(store, now, max_worker_age, report)
+                except RELEASE_ERRORS:
+                    alerts.append(monitor.alert("worker-record-invalid", "worker"))
+            report["status"] = monitor.status(alerts)
+            if results is not None:
+                if started is not None:
+                    report["duration_ms"] = (time.monotonic_ns() - started) // 1_000_000
+                try:
+                    report["transitions"] = monitor.record(store, report)
+                except RELEASE_ERRORS:
+                    alerts.append(monitor.alert("monitor-write-failed", "worker"))
+    except RELEASE_ERRORS:
+        report["timestamp"] = datetime.now(timezone.utc).isoformat()
+        alerts.append(monitor.alert("store-unavailable", "store"))
+    report["status"] = monitor.status(alerts)
+    return report
+
+
 def renewal_worker(args, store, policy):
     """Renew first. Only a successful collection starts the next interval."""
     next_gc = None
     while True:
+        started = time.monotonic_ns()
         results = renew_due(args.base, store, args.within_hours)
         if args.gc:
             statuses = {item["status"] for item in results.values()}
             if "error" in statuses:
                 results["gc"] = dict(status="skipped", reason="renewal-error")
+            elif any(results[name]["status"] == "unconfigured" for name in args.require_channel or ()):
+                results["gc"] = dict(status="skipped", reason="channel-missing")
             elif statuses == {"unconfigured"}:
                 results["gc"] = dict(status="skipped", reason="no-active-channels")
             elif next_gc is not None and time.monotonic_ns() < next_gc:
@@ -498,7 +595,20 @@ def renewal_worker(args, store, policy):
                     results["gc"] = dict(report, status="applied" if args.gc == "apply" else "preview")
                     next_gc = time.monotonic_ns() + NS_PER_MINUTE * (args.gc_every_minutes or DEFAULT_GC_MINUTES)
         # Sample after collection so the worker reports the remaining pressure.
-        if args.report_storage or (store / storage.CONFIG).exists() or (store / storage.CONFIG).is_symlink():
+        if args.monitor:
+            health = health_report(args.base, store, required=args.require_channel or (),
+                                   warn_hours=args.warn_hours or 8, root_warn_days=args.root_warn_days or 30,
+                                   results=results, started=started)
+            results["monitor"] = health
+            if "storage" in health:
+                results["storage"] = health["storage"]
+            changes = health.get("transitions")
+            if changes is None:
+                changes = monitor.transitions([], health["alerts"])
+            for change in changes:
+                event = dict(change, schema=1, event="alert", timestamp=health["timestamp"], scope=health.get("scope"))
+                print(json.dumps(event, sort_keys=True), file=sys.stderr, flush=True)
+        elif args.report_storage or (store / storage.CONFIG).exists() or (store / storage.CONFIG).is_symlink():
             try:
                 results["storage"] = storage_report(args.base, store)
             except RELEASE_ERRORS as error:
@@ -515,6 +625,9 @@ def main():
     parser.add_argument("--store", type=Path, help="default BASE/releases")
     parser.add_argument("--min-hours", type=int, default=0, help="required remaining metadata lifetime")
     commands = parser.add_subparsers(dest="action", required=True)
+    health = commands.add_parser("health", help="inspect promoted channels and storage without making changes")
+    health.add_argument("--full", action="store_true", help="also verify archives, signatures and dependencies")
+    health.add_argument("--max-worker-age-minutes", type=int, help="require a recent monitored renewal pass")
     commands.add_parser("storage", help="report release sizes, filesystem space and warnings")
     config = commands.add_parser("storage-config", allow_abbrev=False, help="save storage policy for this store")
     config.add_argument("--max-store-mib", type=int, help="cap total generation file bytes in MiB (0 disables)")
@@ -536,6 +649,12 @@ def main():
     due.add_argument("--every-minutes", type=int, metavar="MINUTES",
                      help="keep running in the foreground and repeat after each pass")
     due.add_argument("--report-storage", action="store_true", help="include storage usage even without a saved policy")
+    due.add_argument("--monitor", action="store_true", help="record operational events and emit alert transitions")
+    for command in (health, due):
+        command.add_argument("--require-channel", action="append", choices=CHANNELS,
+                             help="treat an absent channel as an error, repeatable")
+        command.add_argument("--warn-hours", type=int, help="warn before active metadata expires (default 8)")
+        command.add_argument("--root-warn-days", type=int, help="warn before root expiry (default 30)")
     due.add_argument("--gc", choices=("preview", "apply"), help="opt in to collection after successful renewal checks")
     due.add_argument("--gc-every-minutes", type=int, metavar="MINUTES",
                      help=f"minimum interval between successful foreground collections (default {DEFAULT_GC_MINUTES})")
@@ -548,6 +667,21 @@ def main():
     gc.add_argument("--apply", action="store_true", help="remove eligible generations and finish interrupted removals")
     args = parser.parse_args()
     store = args.store or args.base / "releases"
+    if args.action in ("health", "renew-due"):
+        if args.warn_hours is not None and not 1 <= args.warn_hours <= 8760:
+            parser.error("use --warn-hours 1..8760")
+        if args.root_warn_days is not None and not 1 <= args.root_warn_days <= 3650:
+            parser.error("use --root-warn-days 1..3650")
+        if args.action == "health":
+            if args.min_hours or (args.max_worker_age_minutes is not None and not 1 <= args.max_worker_age_minutes <= 525600):
+                parser.error("use --warn-hours for health and --max-worker-age-minutes 1..525600")
+            result = health_report(args.base, store, full=args.full, required=args.require_channel or (),
+                                   warn_hours=args.warn_hours or 8, root_warn_days=args.root_warn_days or 30,
+                                   max_worker_age=args.max_worker_age_minutes)
+            print(json.dumps(result, sort_keys=True))
+            return int(result["status"] == "error")
+        if not args.monitor and (args.require_channel or args.warn_hours or args.root_warn_days):
+            parser.error("health options on renew-due require --monitor")
     if args.action in ("storage", "storage-config"):
         if args.min_hours:
             parser.error("storage commands do not use --min-hours")
