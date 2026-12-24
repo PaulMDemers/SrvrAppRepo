@@ -214,6 +214,113 @@ retry the scheduler. Confirm that the latest capture and drill IDs match
 and the alert clears. A healthy receipt alone cannot detect later damage
 or loss of the destination volume.
 
+## Replicate encrypted backups
+
+Replication is optional. Use one off-site directory and one receipt
+series per publisher. The scheduler encrypts the copy before transfer.
+Local snapshots, recovery scratch and restored trees contain plaintext
+keys. Keep these on protected encrypted volumes. A replica exposes its
+timestamped filename and approximate size.
+
+### Prepare the recovery identity and target
+
+Install [age](https://manpages.debian.org/trixie/age/age.1.en.html) on
+both hosts. On an isolated recovery host, create a native identity in
+private storage and export only its public recipient.
+
+```sh
+umask 077
+identity=/secure/recovery/profile.agekey
+age-keygen -o "$identity"
+age-keygen -y "$identity"
+```
+
+Keep a separately protected copy of the same identity and rehearse recovery.
+Verify the printed public key through a trusted channel before putting it
+in the publisher job. The publisher needs only that `age1…` string.
+Protect the job configuration and the path used to locate the age binary.
+
+Mount a separate off-site filesystem using authenticated transport. Use an
+existing owner-only directory (0700) supporting POSIX modes, hard links,
+file and directory fsync, and immediate readback. Check the mount source
+before initialization.
+The local marker helps detect a missing or switched mount after enrollment.
+It cannot prove geographic separation or remote storage durability.
+
+```sh
+replica=/mnt/offsite/profile
+.venv/bin/python backup_replica.py init "$replica"
+```
+
+Run initialization once. Preserve the returned target ID and the
+`.srvrapprepo-target` file. Use independent storage protection against
+deletion by the publishing host, such as immutable remote snapshots.
+
+### Enable and monitor transfers
+
+Use the local paths from [the scheduler setup](#schedule-capture-and-retention).
+Set `RECIPIENT` to the verified public key. Start with a one-shot pass.
+
+```sh
+.venv/bin/python backup_schedule.py "$base" "$copies" \
+    --records "$records" --scratch "$scratch" \
+    --replica-dir "$replica" --recipient "$RECIPIENT"
+```
+
+Keep both options on every run. Add `--every-minutes 60` for foreground
+polling. The first run includes the current snapshot if a new capture
+isn't due. Earlier history stays local and remains subject to local
+retention. Pin earlier snapshots you need to keep. The series binds the destination,
+recipient and target ID. For key or destination changes, begin a separate
+series with fresh local directories and a new target. Retain old identities
+and receipts until all dependent copies have expired.
+
+Allow space for a full encrypted archive in local scratch. The job writes
+only ciphertext to the mount, publishes a new `SNAPSHOT_ID.tar.age` without
+overwriting existing objects and hashes the uploaded bytes on readback.
+Keep each verified `replica-SNAPSHOT_ID.json` from the records directory
+off-host, independently of the replica. Preserve the deployment record and
+generation floors alongside it. An unverified receipt cannot authorize a
+restore. Local pruning leaves remote copies and their receipts intact.
+Plan separate off-site capacity and retention.
+
+With `health --backup-records`, check `replica_id` against `backup_id`.
+The `backup-replication-pending` warning means a transfer is outstanding.
+`backup-replication-failed` stops local pruning. Check the mount, marker,
+space, recipient and job output. A retry checks an existing upload against
+its recorded digest and catches up drilled snapshots missed during an
+outage. A missing or changed copy detected during pre-prune verification
+raises `backup-retention-failed`. Preserve conflicting files and investigate
+before retrying. Never adopt a remote digest as the trusted receipt.
+
+### Recover from an encrypted replica
+
+On the recovery host, use an independently selected, verified receipt and
+the corresponding ciphertext in a private directory. Set `ID` to the
+snapshot ID and `FLOOR` from current records. Add the same `--min-channel`
+requirements used for [local recovery](#verify-and-automate-a-drill).
+The example requires an active stable channel at or above `STABLE`.
+
+```sh
+receipt="/secure/receipts/profile/replica-$ID.json"
+scratch=/secure/drills/profile
+.venv/bin/python backup_replica.py verify "$replica" --receipt "$receipt"
+.venv/bin/python backup_replica.py drill "$replica" --receipt "$receipt" \
+    --identity "$identity" --scratch "$scratch" --min-generation "$FLOOR" \
+    --min-channel "releases/stable=$STABLE"
+.venv/bin/python backup_replica.py restore "$replica" /secure/restored/profile \
+    --receipt "$receipt" --identity "$identity" --scratch "$scratch" \
+    --min-generation "$FLOOR" --min-channel "releases/stable=$STABLE"
+```
+
+Verification compares ciphertext against the trusted receipt. Only a
+drill or restore tests decryption and validates the reconstructed publisher.
+Plan scratch space for the encrypted archive, decrypted tar and unpacked
+tree. A drill removes the test tree. Restore creates a new destination
+with a verified `publisher` subdirectory. Inspect metadata expiry or add
+`--require-fresh`. Follow the cutover checks below using the recovered tree
+and omit the second restore.
+
 ## Restore and cut over
 
 1. Stop publishing and isolate the original writer, including every
