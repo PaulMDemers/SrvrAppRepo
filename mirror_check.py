@@ -39,17 +39,16 @@ def read_metadata(metadata, version=1, delegated=False):
     return documents
 
 
-def verified_targets(documents, pinned_root, catalog, now=None):
-    """Check the signed metadata against the local root and reserved generation."""
+def verified_index(documents, pinned_root, current, delegated, *, pin_version=1, now=None):
+    """Verify the static tree from a public root pin, without any publisher state."""
     now = now or datetime.now(timezone.utc)
     roles = {}
-    roots = root_history(catalog.get("root_version", 1))
-    delegated = "delegated" in catalog
+    roots = root_history(current)
+    require(type(pin_version) is int and 1 <= pin_version <= current, "pinned root outside published history")
+    require(documents[f"{pin_version}.root"] == pinned_root, "public root differs from the pinned root")
     for role, name, kind, limit in (*roots, *index_roles(delegated)):
         data = documents[name]
         require(len(data) <= limit, f"oversized {name}.json")
-        if name == "1.root":
-            require(data == pinned_root, "public root differs from the pinned root")
         try:
             document = Metadata.from_bytes(data)
             require(isinstance(document.signed, kind), f"wrong role in {name}.json")
@@ -76,8 +75,8 @@ def verified_targets(documents, pinned_root, catalog, now=None):
             raise ValueError(f"invalid {role} metadata: {exc}") from exc
         if role != "root" or name == roots[-1][1]:
             require(not document.signed.is_expired(now), f"expired {role} metadata")
-        expected = int(name.split(".")[0]) if role == "root" else catalog["version"]
-        require(document.signed.version == expected, f"{role} version differs from publisher state")
+        expected = int(name.split(".")[0]) if role == "root" else roles["timestamp"].version
+        require(document.signed.version == expected, f"inconsistent {role} version")
     indexes = ["targets", "extras"] if delegated else ["targets"]
     require(set(roles["snapshot"].meta) == {name + ".json" for name in indexes}, "unexpected snapshot entries")
     links = [(name, roles["snapshot"].meta[name + ".json"]) for name in indexes]
@@ -89,23 +88,36 @@ def verified_targets(documents, pinned_root, catalog, now=None):
         except RepositoryError as exc:
             raise ValueError(f"{role} metadata mismatch") from exc
     targets = dict(roles["targets"].targets)
-    packages = catalog["packages"]
     authority = roles["targets"].delegations
     if delegated:
         extras = roles["extras"].targets
-        expected = sorted(packages[key]["path"] for key in catalog["delegated"] if key in packages)
         role = authority.roles["extras"]
-        require(not roles["extras"].delegations and role.paths == expected == sorted(extras)
+        require(not roles["extras"].delegations and role.paths == sorted(extras)
                 and not targets.keys() & extras.keys() and role.threshold == 1 and role.terminating
                 and len(role.keyids) == 1 and set(role.keyids) == set(authority.keys)
                 and role.keyids[0] not in roles["root"].keys, "invalid extras delegation")
-        if "extras_public" in catalog:
-            require(authority.keys[role.keyids[0]].keyval["public"] == catalog["extras_public"],
-                    "extras authority differs from pinned signer")
         targets.update(extras)
     else:
         require(authority is None, "unexpected delegation")
-    require(1 <= len(targets) <= 128 and len(targets) == len(packages), "catalog package count mismatch")
+    require(1 <= len(targets) <= 128, "catalog package count mismatch")
+    return roles, targets
+
+
+def verified_targets(documents, pinned_root, catalog, now=None):
+    """Check published targets against the publisher's reserved generation and assignments."""
+    delegated = "delegated" in catalog
+    roles, targets = verified_index(documents, pinned_root, catalog.get("root_version", 1), delegated, now=now)
+    require(roles["timestamp"].version == catalog["version"], "timestamp version differs from publisher state")
+    packages = catalog["packages"]
+    if delegated:
+        expected = sorted(packages[key]["path"] for key in catalog["delegated"] if key in packages)
+        require(expected == sorted(roles["extras"].targets), "invalid extras delegation")
+        if "extras_public" in catalog:
+            authority = roles["targets"].delegations
+            role = authority.roles["extras"]
+            require(authority.keys[role.keyids[0]].keyval["public"] == catalog["extras_public"],
+                    "extras authority differs from pinned signer")
+    require(len(targets) == len(packages), "catalog package count mismatch")
     seen = set()
     for key, entry in packages.items():
         item = targets.get(entry["path"])

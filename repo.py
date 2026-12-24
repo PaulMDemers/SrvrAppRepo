@@ -421,17 +421,27 @@ def read_catalog(state, *, publisher_state=None):
 
 
 def check_packages(state, pool, targets, staged=None, strict=True, destination=None, scope="profile"):
+    def local_file(name, length):
+        path = pool / name
+        if staged and (staged / name).exists() and not path.exists() and not path.is_symlink():
+            path = staged / name
+        if not path.is_file() or path.is_symlink() or path.stat().st_size != length:
+            raise ValueError(f"missing, linked or wrong length archive {name}")
+        return path.read_bytes()
+
+    check_archives(state, targets, local_file, strict=strict, destination=destination, scope=scope)
+
+
+def check_archives(state, targets, read_archive, *, strict=True, destination=None, scope="profile"):
+    """Verify one bounded archive at a time, then check the whole dependency graph."""
     manifests = {}
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / "package.srvpkg"
         for target in targets.values():
             name = mirror_check.archive_name(target)
-            path = pool / name
-            if staged and (staged / name).exists() and not path.exists() and not path.is_symlink():
-                path = staged / name
-            if not path.is_file() or path.is_symlink() or path.stat().st_size != target.length:
-                raise ValueError(f"missing, linked or wrong length archive {name}")
-            data = path.read_bytes()
+            data = read_archive(name, target.length)
+            if len(data) != target.length:
+                raise ValueError(f"wrong length archive {name}")
             if hashlib.sha256(data).hexdigest() != target.hashes["sha256"]:
                 raise ValueError(f"immutable archive mismatch for {name}")
             if strict:

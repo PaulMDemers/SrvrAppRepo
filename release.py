@@ -29,17 +29,21 @@ def exact_tree(directory, names):
     require({p.name for p in directory.iterdir()} == set(names), f"unexpected release contents in {directory}")
 
 
+def read_tree(tree, current, delegated):
+    exact_tree(tree, ("metadata", "pool"))
+    metadata = tree / "metadata"
+    roles = (*mirror_check.root_history(current), *mirror_check.index_roles(delegated))
+    exact_tree(metadata, (name + ".json" for _, name, _, _ in roles))
+    return mirror_check.read_metadata(metadata, current, delegated)
+
+
 def verify(base, tree, catalog, minimum_hours):
     """Recheck the actual release tree and the authoritative publisher pins."""
     state = base / "private"
     version = catalog["version"]
     current = catalog.get("root_version", 1)
-    exact_tree(tree, ("metadata", "pool"))
-    metadata = tree / "metadata"
     delegated = "delegated" in catalog
-    roles = (*mirror_check.root_history(current), *mirror_check.index_roles(delegated))
-    exact_tree(metadata, (name + ".json" for _, name, _, _ in roles))
-    documents = mirror_check.read_metadata(metadata, current, delegated)
+    documents = read_tree(tree, current, delegated)
     for step in range(1, current + 1):
         expected = (repo.role_directory(state, step) / "root.json").read_bytes()
         require(documents[f"{step}.root"] == expected, "release root differs from publisher")
@@ -47,6 +51,10 @@ def verify(base, tree, catalog, minimum_hours):
     exact_tree(tree / "pool", (mirror_check.archive_name(item) for item in targets.values()))
     scope = catalog.get("scope", "profile")
     repo.check_packages(state, tree / "pool", targets, scope=scope)
+    return report(documents, targets, version, current, delegated, scope, minimum_hours)
+
+
+def report(documents, targets, version, current, delegated, scope, minimum_hours):
     # Only the current root needs to remain fresh during the requested window.
     active = [f"{current}.root", *(name for _, name, _, _ in mirror_check.index_roles(delegated))]
     expires = min(repo.Metadata.from_bytes(documents[name]).signed.expires for name in active)

@@ -237,6 +237,10 @@ Older generations remain available for inspection. To revert a package,
 publish a corrected release in a newer generation. Refresh expiring
 metadata and promote it before clients reach the expiry deadline.
 
+[Audit a deployed channel](docs/release-audit.md) locally or over HTTPS
+with `audit.py`, the client's public pins and an expected minimum generation.
+Use `--json` for recurring checks without access to publisher state.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a
