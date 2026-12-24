@@ -1,6 +1,7 @@
 """Exercise retention only against disposable release stores."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
+import io
 import json
 from pathlib import Path
 import shutil
@@ -16,11 +17,11 @@ import repo
 
 
 @contextmanager
-def at(when):
+def at(when, elapsed=lambda: 0):
     class Clock(datetime):
         @classmethod
         def now(cls, tz=None):
-            return when.astimezone(tz)
+            return (when + timedelta(seconds=elapsed())).astimezone(tz)
 
     with patch.object(repo, "datetime", Clock), patch.object(mirror_check, "datetime", Clock), \
             patch.object(release, "datetime", Clock):
@@ -65,6 +66,151 @@ class ReleaseGcTest(unittest.TestCase):
     def cli(self, *options):
         command = [sys.executable, repo.HERE / "release.py", "--base", self.base, "gc", *options]
         return json.loads(subprocess.check_output(command, timeout=30))
+
+    def activate(self, channels=release.CHANNELS, age=0):
+        repo.publish(self.base, [], now=datetime.now(timezone.utc) - timedelta(hours=age))
+        release.release(self.base, self.store, "stage")
+        for channel in channels:
+            release.release(self.base, self.store, "promote", 8, channel)
+
+    def once(self, *options, status=0):
+        command = [sys.executable, repo.HERE / "release.py", "--base", self.base, "renew-due", *options]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def worker(self, *options, interval=60, passes=5, start=None):
+        argv = ["release.py", "--base", str(self.base), "renew-due", "--every-minutes", str(interval), *options]
+        output = io.StringIO()
+        elapsed = 0
+
+        def advance(seconds):
+            nonlocal elapsed
+            self.assertEqual(seconds, 60 * interval)
+            elapsed += seconds
+            if elapsed == passes * 60 * interval:
+                raise KeyboardInterrupt
+
+        clock = at(start, lambda: elapsed) if start else nullcontext()
+        with clock, patch.object(sys, "argv", argv), redirect_stdout(output), \
+                patch.object(release.time, "monotonic_ns", lambda: elapsed * 1_000_000_000), \
+                patch.object(release.time, "sleep", advance), self.assertRaises(KeyboardInterrupt):
+            release.main()
+        return [json.loads(line) for line in output.getvalue().splitlines()]
+
+    def test_worker_requires_explicit_opt_in_and_obeys_manual_policy(self):
+        self.activate()
+        options = ["--keep", "1", "--grace-hours", "24", "--pin", "4", "--pin", "6"]
+        before = contents(self.base)
+        self.assertEqual(set(self.once()), set(release.CHANNELS))
+        preview = self.once("--gc", "preview", *options)["gc"]
+        self.assertEqual(preview, dict(self.cli(*options), status="preview"))
+        self.assertEqual(contents(self.base), before)
+        applied = self.once("--gc", "apply", *options)["gc"]
+        self.assertEqual(applied["status"], "applied")
+        self.assertEqual(applied["removed"], [1, 2, 3, 5])
+        self.assertEqual(self.cli(*options)["candidates"], [])
+
+    def test_worker_renews_healthy_channel_but_defers_gc_on_error(self):
+        self.activate(["stable"], age=20)
+        result = self.once("--gc", "apply", "--keep", "0", status=1)
+        self.assertEqual(result["stable"]["status"], "renewed")
+        self.assertEqual(result["development"]["status"], "error")
+        self.assertEqual(result["gc"], dict(status="skipped", reason="renewal-error"))
+        self.assertTrue((self.store / "generation-4").is_dir())
+        for channel in release.CHANNELS:
+            (self.store / channel).unlink()
+        before = contents(self.store)
+        result = self.once("--gc", "apply", "--keep", "0")
+        self.assertEqual(result["gc"], dict(status="skipped", reason="no-active-channels"))
+        self.assertEqual(contents(self.store), before)
+
+    def test_worker_reports_gc_failure_without_losing_renewal(self):
+        self.activate(age=20)
+        result = self.once("--gc", "apply", "--pin", "999", status=1)
+        self.assertEqual(result["gc"]["status"], "error")
+        self.assertIn("unknown pinned generation", result["gc"]["error"])
+        for channel in release.CHANNELS:
+            self.assertEqual(result[channel]["status"], "renewed")
+            self.assertEqual(release.channel_generation(self.store / channel), result[channel]["generation"])
+        self.assertTrue((self.store / "generation-1").is_dir())
+
+    def test_worker_default_daily_preview(self):
+        self.activate()
+        before = contents(self.store)
+        results = self.worker("--gc", "preview", interval=360)
+        self.assertEqual([r["gc"]["status"] for r in results],
+                         ["preview", "skipped", "skipped", "skipped", "preview"])
+        self.assertTrue(all(r["development"]["status"] == "fresh" for r in results))
+        self.assertEqual(contents(self.store), before)
+
+    def test_worker_reports_actual_usage_after_collecting_over_limit_store(self):
+        self.activate()
+        # Pad an expired snapshot with valid whitespace, independent of archive compression.
+        with (self.store / "generation-4/catalog.json").open("ab") as catalog:
+            catalog.write(b" " * 1024 * 1024)
+        before = release.storage_report(self.base, self.store,
+                                        changes={"max_store_mib": 1, "warn_free_mib": 0})
+        self.assertEqual(before["status"], "limit")
+        self.assertEqual(self.once(status=1)["storage"]["status"], "limit")
+        result = self.once("--gc", "apply", "--keep", "0")
+        self.assertEqual(result["gc"]["removed"], list(range(1, 8)))
+        self.assertEqual(result["storage"]["status"], "ok")
+        self.assertEqual(result["storage"]["store_bytes"], before["store_bytes"] - result["gc"]["bytes"])
+        self.assertEqual(result["storage"]["generation_count"], 1)
+
+    def test_worker_collects_expired_history_across_multiple_renewals(self):
+        for channel in ("development", "testing"):
+            (self.store / channel).unlink()
+        stable = self.store / "stable"
+        original = contents(stable / "pool")
+        staged = contents(self.store / "generation-2")
+        results = self.worker("--gc", "apply", "--gc-every-minutes", "720", "--keep", "0",
+                              "--grace-hours", "12", interval=360, passes=10, start=self.issued)
+        renewed = [(i * 6, r["stable"]["generation"]) for i, r in enumerate(results)
+                   if r["stable"]["status"] == "renewed"]
+        self.assertEqual(renewed, [(18, 8), (36, 9), (54, 10)])
+        removed = [(i * 6, r["gc"]["removed"]) for i, r in enumerate(results)
+                   if r["gc"]["status"] == "applied"]
+        self.assertEqual(removed, [(0, []), (12, []), (24, []), (36, [1, 3, 4, 5, 6, 7]), (48, [])])
+        self.assertEqual(contents(stable / "pool"), original)
+        self.assertEqual(contents(self.store / "generation-2"), staged)
+        with at(self.issued + timedelta(hours=54)):
+            self.assertEqual(release.check_channel(self.base, "stable")["generation"], 10)
+
+    def test_worker_retries_interrupted_removal_then_waits(self):
+        self.activate()
+        remove = release.remove_generation
+
+        def interrupt(path, trash, files, directories):
+            if path != trash:
+                path.rename(trash)
+                raise OSError("interrupted")
+            remove(path, trash, files, directories)
+
+        with patch.object(release, "remove_generation", interrupt):
+            results = self.worker("--gc", "apply", "--keep", "6", "--gc-every-minutes", "120")
+        self.assertEqual([r["gc"]["status"] for r in results],
+                         ["error", "applied", "skipped", "applied", "skipped"])
+        self.assertEqual(results[1]["gc"]["pending"], [1])
+        self.assertEqual(results[1]["gc"]["removed"], [1])
+        self.assertEqual(results[2]["gc"]["reason"], "not-due")
+        self.assertEqual(results[3]["gc"]["removed"], [])
+        self.assertEqual(self.gc()["pending"], [])
+
+    def test_invalid_worker_flags_stop_before_renewal(self):
+        argv = ["release.py", "--base", str(self.base), "renew-due"]
+        for options in (["--keep", "0"], ["--gc", "apply", "--pin", "0"],
+                        ["--gc", "preview", "--grace-hours", "-1"],
+                        ["--gc", "apply", "--gc-every-minutes", "60"],
+                        ["--every-minutes", "60", "--gc-every-minutes", "120"],
+                        ["--gc", "apply", "--every-minutes", "60", "--gc-every-minutes", "30"]):
+            with self.subTest(options=options), patch.object(sys, "argv", argv + options), \
+                    redirect_stderr(io.StringIO()), patch.object(release, "renew_due") as renew:
+                with self.assertRaises(SystemExit) as error:
+                    release.main()
+                self.assertEqual(error.exception.code, 2)
+                renew.assert_not_called()
 
     def test_preview_apply_and_publish(self):
         before = contents(self.base)

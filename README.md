@@ -270,7 +270,8 @@ object with a result per channel. The default window is eight hours, with
 a range of 1–23 hours. Choose an interval shorter than this window and leave
 time for verification and retries. The worker runs immediately, waits after
 each pass and retries failed channels on the next pass. Stop it with Ctrl+C.
-No scheduler is installed by the build.
+No scheduler is installed by the build. Collection is off unless you
+[enable it explicitly](#schedule-collection-with-the-renewal-worker).
 
 - `unconfigured` means the link is absent. There is no implicit promotion.
 - `fresh` means the signed metadata lasts beyond the window. This quick
@@ -289,7 +290,7 @@ To force renewal before expiry, run
 The publisher validates the signed metadata and checks the archive bytes,
 publisher signatures and dependency graph while copying. It verifies the
 new generation before switching the channel. Each generation uses a
-separate copy of its archives. Monitor free space and
+separate copy of its archives. [Monitor free space](#monitor-and-limit-release-storage) and
 [review retention](#collect-inactive-release-generations). Keep the release
 store private and writable only by the trusted publisher.
 
@@ -367,7 +368,7 @@ Use `--keep 5 --grace-hours 72` for a longer history. Repeat `--pin N` to
 protect specific generations for this invocation. Supply those pins on
 every preview, application and scheduled run. A missing pin stops the
 pass. Even `--keep 0 --grace-hours 0` protects active, current, pinned and
-unexpired releases. Renewal never runs collection automatically.
+unexpired releases.
 
 The JSON report lists retained generations and reasons, candidates,
 their total file bytes, interrupted removals (`pending`) and generations
@@ -384,6 +385,105 @@ Deletion commits one generation at a time by renaming its directory to
 since increased. Leave these directories in place for recovery. Collection
 leaves the working mirror, publisher state, generation reservations and
 other stores untouched. Run it separately for each profile or system store.
+
+### Schedule collection with the renewal worker
+
+Start with a single pass to see what would be removed after renewal.
+`--gc preview` previews **only collection**. Due channels still renew.
+Use the standalone `gc` command for a read-only preview of the current store.
+
+```sh
+base=build/reference/profile
+.venv/bin/python release.py --base "$base" renew-due --gc preview --keep 5 --grace-hours 72
+```
+
+After reviewing the policy, use `--gc apply` to authorize removal on each
+scheduled collection. For hourly renewal checks and daily collection, run
+
+```sh
+.venv/bin/python release.py --base "$base" renew-due --every-minutes 60 \
+    --gc apply --gc-every-minutes 1440 --keep 5 --grace-hours 72
+```
+
+Pass the same retention settings and any repeated `--pin N` options to
+both commands. The worker checks every channel first and runs collection
+on the first successful pass with an active channel. Subsequent passes
+wait at least `--gc-every-minutes` (default 1440) after a successful
+preview or application. The interval must be at least `--every-minutes`.
+The timer uses elapsed time within the process. Restarting the worker
+starts a new schedule. For an external scheduler, omit both interval
+flags and include `--gc` only on invocations that should collect.
+
+With collection enabled, each JSON result includes a `gc` entry.
+`preview` and `applied` include the standalone collection report.
+`skipped` gives the reason (`not-due`, `no-active-channels` or
+`renewal-error`). A collection `error` leaves completed renewals in place.
+A one-shot run exits 1 on renewal or collection errors. A foreground
+worker retries failed work on the next pass. Budget time for the full
+store scan as the worker waits until collection finishes before sleeping.
+
+### Monitor and limit release storage
+
+Run `storage` for a read-only JSON report. It counts each generation once,
+even if several channels share it. Use the same `--base` and optional
+`--store` as the publisher.
+
+```sh
+base=build/reference/profile
+.venv/bin/python release.py --base "$base" storage
+.venv/bin/python release.py --base "$base" gc
+```
+
+`store_bytes` sums the file lengths of active, inactive and partially
+removed generations. The report lists each generation's size, channel
+names and whether it matches the working publisher version. Inactive
+bytes include protected history. Use the separate `gc` preview above for
+verified removal candidates. The storage report reads file sizes without
+hashing archives.
+
+`free_bytes` measures available space on the store's filesystem.
+`available_bytes` is the smaller of the remaining store allowance and free
+space above the reserve. Actual allocations also depend on filesystem
+blocks, directory entries, temporary files and other writers. Leave room
+for a full new generation and verification before the next collection.
+
+Use `storage-config` after publishing to set limits, including before the
+first stage. This example caps generation files at 10 GiB, reserves 1 GiB
+of filesystem space, and warns when less than another 512 MiB remains.
+
+```sh
+.venv/bin/python release.py --base "$base" storage-config \
+    --max-store-mib 10240 --min-free-mib 1024 --warn-free-mib 512
+```
+
+Settings are nonnegative whole MiB (1 MiB = 1,048,576 bytes). Each store
+keeps its own private `.storage.json`. Updating one setting preserves the
+others. Use zero to disable an individual threshold or `storage-config
+--reset` to restore defaults. Both hard limits default to off. The default
+free-space warning threshold is 256 MiB above the reserve. A configured
+store cap also triggers a warning at 90% usage.
+
+Staging, renewal and promotions that create a new generation check limits
+before copying and before committing. A blocked write leaves channel links
+and generation reservations unchanged. The cap excludes the working
+mirror, publisher keys and other stores. The reserve is a check at write
+time. Other processes can still consume space.
+
+The renewal worker reads saved settings each pass and includes a
+`storage` summary after any collection. To request that summary without
+saving settings, add `--report-storage` to `renew-due`. A new generation
+can also report `storage_warnings` directly. Watch for these statuses.
+
+- `ok` means no threshold was reached.
+- `warning` reports `low-free-space` or `near-store-limit`. Writes can
+  continue if they fit.
+- `limit` reports `free-space-reserve` or `store-limit`. The `storage`
+  command and one-shot worker exit 1. A write can fail earlier if the
+  remaining allowance is too small for the requested generation.
+
+Storage pressure never enables deletion or relaxes retention. If a renewal
+fails for lack of space, scheduled collection skips that pass. Review
+`gc` manually, free space or adjust the policy, then retry the renewal.
 
 ### Development certificates
 
