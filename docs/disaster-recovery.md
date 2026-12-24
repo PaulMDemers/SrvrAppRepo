@@ -984,9 +984,99 @@ Recovery revokes the snapshot's active and staged transfer keys. Hosts
 also revoke locally accepted live keys absent from the recovered copy.
 After synchronizing, stage and activate fresh transfer keys, deliver
 new packets and verify the restore drill and publisher health. Preserve
-ordering checkpoints and local revocations. If the offline recovery
-key or verified policy history is unavailable, stop and arrange
-independent trust provisioning. The exchange cannot reset a recovery pin.
+ordering checkpoints and local revocations. If the offline key is
+unavailable, follow the [recovery key procedure](#rotate-or-revoke-an-offline-recovery-key).
+If verified policy history is missing, stop and arrange independent
+trust provisioning. The exchange cannot reset a recovery pin.
+
+### Rotate or revoke an offline recovery key
+
+Perform these steps separately for `receipts` and `status`. Upgrade all
+workers before changing pins. Pause online authority handoffs until each
+sender and receiver has the new pin. Normal policy renewal can continue.
+For suspected compromise, **start with emergency revocation below**.
+
+Check `backup_trust.py show "$channel" "$trust"` on each endpoint
+against independent records. Set `AUTHORITY` to the current online
+`distribution.authority`, `STREAM` to `distribution.stream` and
+`OLD` to the existing offline `recovery_key`. Investigate any disagreement
+before proceeding. Protect the trust directory and its key history.
+
+**Planned rotation**
+
+1. Generate the replacement on a separate offline host. Verify the full
+   new public pin as `NEXT` independently on both offline hosts and each
+   endpoint. Use private directories and new output paths outside the
+   key directories. Keep each private key on its own host.
+
+   ```sh
+   .venv/bin/python backup_authority.py keygen "$new_offline"
+   .venv/bin/python backup_recovery.py request "$channel" \
+       --key-dir "$new_offline" --authority-key "$AUTHORITY" --stream "$STREAM" \
+       --recovery-key "$OLD" --output "$request"
+   ```
+
+2. Transfer the signed request to the old offline host. Confirm the
+   expected channel, stream, authority and replacement pin, then sign
+   the request with the current offline key.
+
+   ```sh
+   .venv/bin/python backup_recovery.py endorse "$channel" \
+       --key-dir "$old_offline" --authority-key "$AUTHORITY" --stream "$STREAM" \
+       --next-key "$NEXT" --request "$request" --output "$change"
+   ```
+
+3. Deliver the resulting change file (mode 0600) to each enrolled host.
+   Run the following for each local trust directory within 24 hours of
+   request creation. Use the independently confirmed value of `NEXT`.
+
+   ```sh
+   .venv/bin/python backup_recovery.py apply "$channel" "$trust" \
+       --authority-key "$AUTHORITY" --next-key "$NEXT" --change "$change"
+   .venv/bin/python backup_trust.py show "$channel" "$trust"
+   ```
+
+4. Check that `recovery_key` equals `NEXT` and `recovery_retired` contains
+   `OLD`. Verify the authority, transfer pins and delivery health. If a
+   host missed the window, issue a fresh request for the same pair and
+   repeat endorsement for that host. Retire the old private key only
+   after all endpoints are accounted for.
+
+**Emergency revocation**
+
+Isolate unreachable endpoints. On each reachable endpoint run the
+following immediately, using the exact suspect public pin.
+
+```sh
+.venv/bin/python backup_recovery.py revoke "$channel" "$trust" \
+    --authority-key "$AUTHORITY" --recovery-key "$OLD"
+.venv/bin/python backup_trust.py show "$channel" "$trust"
+```
+
+Check `recovery_revoked`. Revoking the current key leaves
+`recovery_pending` set to its pin. This blocks new authority handoffs.
+An already trusted online authority can still renew policy and deliver
+transfer key changes. If it may also be compromised, [block the online
+authority](#replace-a-distribution-signing-authority) and investigate
+previously accepted approvals. Replacing a recovery key preserves that
+block. Revoking a retired key leaves the active key in place.
+
+Generate and verify a fresh replacement as in step 1. Add `--emergency`
+to the request command and write the signed request to `"$change"`.
+Skip endorsement. Apply and verify as in step 3. This requires a matching
+local revocation and explicit confirmation of the new pin. Check that
+`recovery_pending` is gone, `recovery_key` equals `NEXT` and `OLD` remains
+revoked. Do not use the original enrollment command to reset trust.
+
+**Keep the signed change records.** Archive each applied change file
+with the independent deployment record. When the current online authority
+was installed under an earlier recovery pin, pass
+`--recovery-change "$change"` to **both** `backup_authority.py approve`
+and `install` at the next authority handoff. Repeat the option in order
+for every recovery key change since that authority was installed.
+Archived changes remain usable for this history check after the 24-hour
+application window. Omit the option for the first online authority handoff
+or when its previous approval already used the current recovery pin.
 
 ## Restore and cut over
 

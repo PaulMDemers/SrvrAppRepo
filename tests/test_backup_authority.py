@@ -16,7 +16,7 @@ import backup_trust as trust
 from tests.test_backup_distribution import DistributionFixture
 
 
-class AuthorityTest(DistributionFixture):
+class AuthorityFixture(DistributionFixture):
     def prepare(self, module, *, pin=True):
         self.setup_stream(module)
         base = self.outbox.parent
@@ -35,6 +35,8 @@ class AuthorityTest(DistributionFixture):
     def install(self):
         return authority.install(self.inbox, self.channel, self.next, self.recovery, self.approval)
 
+
+class AuthorityTest(AuthorityFixture):
     def test_planned_rotation_survives_renewal_with_unchanged_transfer_keys(self):
         for module in (receipts, status):
             with self.subTest(module=module.__name__):

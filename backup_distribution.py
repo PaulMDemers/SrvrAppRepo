@@ -176,11 +176,13 @@ def sync(directory, channel, *, authority=None, stream=None, minimum=None, inbox
             authority, recovering = check_successor(policy, previous, packet, channel, now)
         issued = validate(packet, channel, authority, now)
         local_keys = trust.key_history(policy)
-        require(authority not in local_keys and policy.get("recovery_key") not in trust.key_history(packet),
+        offline = trust.recovery_keys(policy)
+        require(authority not in local_keys and offline.isdisjoint(trust.key_history(packet) | {authority}),
                 "authority and transfer keys must be separate")
         if "handoff" in packet:
             approval = packet["handoff"]
-            require(not local_keys.intersection(approval["former"] + [approval["recovery_key"]]),
+            require(offline.isdisjoint(approval["former"])
+                    and not local_keys.intersection(approval["former"] + [approval["recovery_key"]]),
                     "authority and transfer keys must be separate")
         require(packet["stream"] == stream, "wrong distribution stream")
         require(packet["revision"] >= minimum, "key policy rollback")
