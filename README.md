@@ -289,8 +289,9 @@ To force renewal before expiry, run
 The publisher validates the signed metadata and checks the archive bytes,
 publisher signatures and dependency graph while copying. It verifies the
 new generation before switching the channel. Each generation uses a
-separate copy of its archives. Monitor free space. Keep the release store
-private and writable only by the trusted publisher.
+separate copy of its archives. Monitor free space and
+[review retention](#collect-inactive-release-generations). Keep the release
+store private and writable only by the trusted publisher.
 
 **Generation numbers are shared across a publisher.** For example, stable
 can serve revision 1 at generation 1 while development serves revision 2 at
@@ -342,6 +343,47 @@ than assuming the working mirror matches it. This uses the default store.
 
 Provision the resulting `private/srvpkg-system.conf` and the matching public
 publisher key through the existing trusted boot process.
+
+### Collect inactive release generations
+
+Run `release.py gc` on the publisher to preview one store. Back up any
+history you need to retain. Deletion requires an explicit `--apply`.
+
+```sh
+base=build/reference/profile
+.venv/bin/python release.py --base "$base" gc
+# After reviewing the preview, apply the same policy.
+.venv/bin/python release.py --base "$base" gc --apply
+```
+
+The default policy protects all three channel targets, the current
+publisher generation if staged, and the three newest other generations
+in this store. An older release becomes eligible only **24 hours after
+its signed timestamp expires**. File modification times have no effect.
+Choose a grace period appropriate for your distribution and audit windows.
+Keep the publisher clock accurate.
+
+Use `--keep 5 --grace-hours 72` for a longer history. Repeat `--pin N` to
+protect specific generations for this invocation. Supply those pins on
+every preview, application and scheduled run. A missing pin stops the
+pass. Even `--keep 0 --grace-hours 0` protects active, current, pinned and
+unexpired releases. Renewal never runs collection automatically.
+
+The JSON report lists retained generations and reasons, candidates,
+their total file bytes, interrupted removals (`pending`) and generations
+removed by this run. Actual disk space reclaimed depends on the filesystem.
+Each run recalculates the plan under the publisher and store locks.
+It verifies metadata and reads every archive in complete releases before
+deleting anything. Allow time for that work between renewals. A broken
+channel link, inconsistent snapshot or unexpected file in a generation
+stops collection. Investigate the error before retrying.
+
+Deletion commits one generation at a time by renaming its directory to
+`.gc-N-CATALOG_DIGEST`. After interruption, preview again and run with
+`--apply` to finish committed removals, even if the retention count has
+since increased. Leave these directories in place for recovery. Collection
+leaves the working mirror, publisher state, generation reservations and
+other stores untouched. Run it separately for each profile or system store.
 
 ### Development certificates
 
