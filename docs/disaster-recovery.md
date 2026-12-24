@@ -367,9 +367,118 @@ and archive the pending receipt under its retired name. Preserve evidence
 and investigate any ambiguity. Run a fresh preview with `--force` and
 confirm health before re-enabling removal.
 
+### Transfer authenticated backup receipts
+
+After the first verified transfer, use `backup_receipts.py` to send a
+signed inventory from the publisher to the recovery host. This replaces
+manual copying of the schedule and receipt files for unattended drills.
+The inventory includes each retained replica's verified receipt plus
+the latest capture and local drill times. It omits local storage paths,
+private keys, plaintext backups and the ciphertext itself. Keep the receipt
+route and accepted inventory independent of the replica volume.
+
+#### Enroll the publisher
+
+Use a new signing key per publisher and target. Prepare a protected
+parent for the new key directory and a separate existing private outbox
+(0700). Run on the publisher.
+
+```sh
+receipt_keys=/secure/receipt-keys/profile
+receipt_outbox=/secure/receipt-outbox/profile
+records=/secure/receipts/profile
+.venv/bin/python backup_receipts.py keygen "$receipt_keys"
+```
+
+Transfer the printed public key to trusted configuration on the recovery
+host as `RECEIPT_KEY`. Verify the value independently. Also pin
+`PUBLISHER_SHA256` from the original publisher's public key file digest
+(the `publisher_sha256` field of the recovery record) and `TARGET`
+from the replica initialization record. Never take these values from
+an incoming file. Keep `receipt-signing.pem` on the publisher, outside
+the backup tree and served directories. Keep the status signing key on
+the recovery host for the opposite direction.
+
+#### Publish and receive the inventory
+
+Run the publisher worker with the scheduler's trusted records.
+
+```sh
+.venv/bin/python backup_receipts.py publish --records "$records" \
+    --key-dir "$receipt_keys" --outbox "$receipt_outbox" --every-minutes 15
+```
+
+The worker locks the records directory while collecting receipts. A conflict
+with another job causes a retry at the next poll. It requires a matching
+capture, successful local drill and completed replication. An unverified
+receipt, incomplete retirement or missing evidence for a removed receipt
+stops publication. The inventory is limited to one MiB. Monitor capacity
+and keep the independent receipt archive. Never truncate an inventory to
+make it fit.
+
+Expose only `backup-receipts.signed.json` on an access-controlled HTTPS
+endpoint or private read-only mount. The file contains operational metadata
+including publisher identity, release history and storage identifiers.
+Preserve the exact bytes. Keep the private key and source records out of
+the shared directory. Provisioning the endpoint remains an operator task.
+
+On the recovery host, create an empty owner-only destination (0700). Set
+`RECEIPT_URL` to the full HTTPS URL for the inventory.
+
+```sh
+trusted=/secure/incoming/profile
+.venv/bin/python backup_receipts.py receive --destination "$trusted" \
+    --public-key "$RECEIPT_KEY" --publisher-sha256 "$PUBLISHER_SHA256" \
+    --target "$TARGET" --url "$RECEIPT_URL" --every-minutes 5
+```
+
+Use `--ca-file FILE` for a private CA. Alternatively replace the URL with
+`--inbox /mnt/receipt-exchange/profile` for a private mount. The same HTTPS
+and mount restrictions as [status delivery](#receive-on-the-publisher)
+apply. Omit `--every-minutes` on either host for one-shot operation.
+Check exit status and JSON output on both hosts. Polling retries failed
+passes. An identical delivery reports `unchanged` and retains its original
+issue time. The default maximum delivery age is 60 minutes, configurable
+with `--max-age-minutes`.
+
+A valid inventory atomically replaces the accepted file. Verification
+errors leave the previous file intact. The signer and receiver use their
+previous signed files to reject older transfers, earlier snapshots,
+decreasing reservations and conflicting receipts for the same snapshot.
+Protect both files across restarts. Keep UTC clocks synchronized. For
+rotation, pause delivery, preserve the old files and public key, create
+new directories and a new signing key, and provision the new pin through
+a trusted channel. Compare the first new inventory with the previous one
+and your independent generation floors before switching recovery jobs.
+
 ### Recover from an encrypted replica
 
-On the recovery host, use an independently selected, verified receipt and
+For a signed inventory, set `ID` to a retained snapshot ID and `FLOOR` to
+the minimum reservation from the independent deployment record. The example
+requires stable at or above generation `STABLE`. Use the original target
+marker and the pinned receipt public key.
+Omitting `--snapshot-id` selects the latest snapshot in that inventory.
+
+```sh
+replica=/mnt/offsite/profile
+scratch=/secure/drills/profile
+identity=/secure/recovery/profile.agekey
+inventory="$trusted/backup-receipts.signed.json"
+.venv/bin/python backup_replica.py verify "$replica" --receipt "$inventory" \
+    --receipt-key "$RECEIPT_KEY" --snapshot-id "$ID"
+.venv/bin/python backup_replica.py restore "$replica" /secure/restored/profile \
+    --receipt "$inventory" --receipt-key "$RECEIPT_KEY" --snapshot-id "$ID" \
+    --identity "$identity" --scratch "$scratch" --min-generation "$FLOOR" \
+    --min-channel "releases/stable=$STABLE"
+```
+
+Manual recovery can use an archived signed inventory during a prolonged
+outage. It verifies the signature and target without enforcing the live
+delivery deadline. Check the selected generation and channel floors against
+independent records before cutover. Supply the same receipt and key options
+to `backup_replica.py drill` for a disposable rehearsal.
+
+For an externally authenticated individual receipt, use a trusted file and
 the corresponding ciphertext in a private directory. Set `ID` to the
 snapshot ID and `FLOOR` from current records. Add the same `--min-channel`
 requirements used for [local recovery](#verify-and-automate-a-drill).
@@ -408,10 +517,11 @@ Prepare separate owner-only directories (0700) and files (0600).
 
 - Mount the replica directory read-only, including its original
   `.srvrapprepo-target` marker. Its path may differ from the publishing host.
-- Provision read-only copies of `backup-status.json` and the latest verified
-  `replica-SNAPSHOT_ID.json` over a trusted channel independent of the
-  ciphertext. Refresh these records after each transfer. Keep the status
-  and receipt consistent. Never select a snapshot by remote filename alone.
+- Provide read-only access to the accepted signed receipt inventory.
+  The worker verifies it with the separately pinned public key before
+  decryption. For existing externally authenticated deployments only,
+  omit `--receipt-key` and provide the original `backup-status.json` and
+  latest verified `replica-SNAPSHOT_ID.json` together in a separate directory.
 - Supply a protected native age identity usable without an interactive
   prompt. Keep it outside the replica, receipts, scratch and status paths.
 - Use private encrypted scratch with room for a staged ciphertext, the
@@ -429,6 +539,7 @@ status=/secure/drill-results/profile
 scratch=/secure/drills/profile
 identity=/secure/recovery/profile.agekey
 .venv/bin/python backup_offsite_drill.py "$replica" --records "$trusted" \
+    --receipt-key "$RECEIPT_KEY" --max-receipt-age-minutes 60 \
     --status-dir "$status" --identity "$identity" --scratch "$scratch" \
     --min-generation "$FLOOR" --min-channel "releases/stable=$STABLE" --force
 ```
@@ -440,6 +551,8 @@ drill runs immediately. Later successful passes wait `--interval-hours`
 interrupted or failed drill on the next poll. Update floors when releases
 change and use `--force` to test a new policy immediately.
 
+Signed drills require delivery within `--max-receipt-age-minutes` (default
+60). This deadline is independent of the age of the replica itself.
 The latest capture, local drill and confirmed transfer must agree. The
 default `--max-replica-age-hours 30` assumes daily transfers. A stale or
 future capture, an older generation or changed ciphertext for a previously
@@ -457,8 +570,8 @@ The recovery job writes `offsite-drill.json` in its status directory.
 A separate signer publishes a signed report on each poll, including failed
 and running attempts. The publisher receives only the signed file. The
 transfer job never needs the age identity, decrypted tree or repository
-signing keys. Provision the replica receipts used for recovery independently.
-This return channel is for drill reports only.
+signing keys. Use [receipt transfer](#transfer-authenticated-backup-receipts) for recovery
+records. This return channel is for drill reports only.
 
 #### Prepare a dedicated signing key
 
