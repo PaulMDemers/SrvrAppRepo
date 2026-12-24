@@ -73,10 +73,14 @@ def verify(base, tree, catalog, minimum_hours):
     return info
 
 
-def report(documents, targets, version, current, delegated, scope, minimum_hours):
-    # Only the current root needs to remain fresh during the requested window.
+def active_expiry(documents, current, delegated):
+    """Superseded roots do not constrain the lifetime of the active release."""
     active = [f"{current}.root", *(name for _, name, _, _ in mirror_check.index_roles(delegated))]
-    expires = min(repo.Metadata.from_bytes(documents[name]).signed.expires for name in active)
+    return min(repo.Metadata.from_bytes(documents[name]).signed.expires for name in active)
+
+
+def report(documents, targets, version, current, delegated, scope, minimum_hours):
+    expires = active_expiry(documents, current, delegated)
     require(expires > datetime.now(timezone.utc) + timedelta(hours=minimum_hours),
             "release expires inside the requested deployment window")
     return dict(generation=version, scope=scope, packages=len(targets), root_version=current,
@@ -331,7 +335,14 @@ def renew_due(base, store, within_hours=8):
     return results
 
 
-def gc_inventory(base, directory, generation, scope, pending):
+def archived_targets(documents, catalog):
+    """Authenticate historical contents only. Never use this for serving or signing."""
+    earliest = min(repo.Metadata.from_bytes(data).signed.expires for data in documents.values())
+    return mirror_check.verified_targets(documents, documents["1.root"], catalog,
+                                         now=earliest - timedelta(microseconds=1))
+
+
+def gc_inventory(base, directory, generation, scope, pending, *, full=False):
     """Validate the managed layout, allowing missing entries only after a GC rename."""
     files, directories = [], []
     device = directory.parent.stat().st_dev
@@ -380,13 +391,9 @@ def gc_inventory(base, directory, generation, scope, pending):
             for name in children(pool, archives):
                 record(pool / name)
         if not pending:
-            # Authenticate old snapshots at a time when all their roles were valid.
-            # Only this inventory accepts historical metadata, never serving or signing.
             documents = pinned_documents(base, tree, catalog)
-            earliest = min(repo.Metadata.from_bytes(data).signed.expires for data in documents.values())
-            targets = mirror_check.verified_targets(documents, documents["1.root"], catalog,
-                                                    now=earliest - timedelta(microseconds=1))
-            repo.check_packages(base / "private", tree / "pool", targets, strict=False)
+            targets = archived_targets(documents, catalog)
+            repo.check_packages(base / "private", tree / "pool", targets, strict=full, scope=scope)
             expires = repo.Metadata.from_bytes(documents["timestamp"]).signed.expires
     return size, expires, trash, files, directories
 
