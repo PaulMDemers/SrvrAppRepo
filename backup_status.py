@@ -9,12 +9,14 @@ import time
 
 import backup_state as records
 import backup_transfer as transfer
-from backup_transfer import ERRORS, PUBLIC, diagnostic, locked, require, separate
+import backup_trust as trust
+from backup_transfer import ERRORS, diagnostic, locked, require, separate
 from release_monitor import alert, private_path
 
-PACKET = "offsite-drill.signed.json"
+CHANNEL = trust.STATUS
+PACKET = CHANNEL.packet
 KEY = "status-signing.pem"
-DOMAIN = b"SrvrAppRepo/offsite-drill-status/v1\0"
+DOMAIN = CHANNEL.domain
 MAX_BYTES = 16384
 
 
@@ -42,7 +44,7 @@ def validate_report(job, issued):
 
 
 def verify(packet, public, now):
-    transfer.verify(DOMAIN, packet, public, {"schema", "issued_at", "report"}, "status")
+    transfer.verify(DOMAIN, packet, public, CHANNEL.fields, "status")
     issued = records.timestamp(packet["issued_at"])
     require(issued <= now, "status transfer clock ahead")
     validate_report(packet["report"], issued)
@@ -68,43 +70,48 @@ def check_progress(previous, current):
                 "previous drill success lost or changed")
 
 
-def publish(status_dir, key_dir, outbox):
+def publish(status_dir, key_dir, outbox, *, trust_dir=None):
     separate(status_dir, key_dir, outbox)
     key = transfer.signing_key(key_dir, KEY)
     with locked(outbox):
+        public = key.public_key().public_bytes_raw().hex()
+        pin = trust.signing_pin(trust_dir, CHANNEL, outbox, public)
         job = records.offsite_status(status_dir / records.OFFSITE_STATUS)
         now = utcnow()
         validate_report(job, now)
         payload = dict(schema=1, issued_at=now.isoformat(), report=job)
         packet = transfer.sign(DOMAIN, payload, key)
         previous = records.read(outbox / PACKET)
+        prior = trust.previous_key(pin, CHANNEL, outbox, previous, public)
         if previous:
-            verify(previous, key.public_key().public_bytes_raw().hex(), now)
+            verify(previous, prior, now)
             check_progress(previous, packet)
-        records.save(outbox / PACKET, packet)
+        trust.save_packet(pin, CHANNEL, outbox, packet)
     return dict(status="published", issued_at=packet["issued_at"])
 
 
 def receive(directory, destination, public, *, url=None, ca_file=None, inbox=None, max_minutes=60):
     require((inbox is None) != (url is None) and (url or ca_file is None), "choose one transfer source")
-    require(1 <= max_minutes <= 10080 and PUBLIC.fullmatch(public), "invalid transfer age or public key")
+    require(1 <= max_minutes <= 10080 and trust.valid_pin(public), "invalid transfer age or public key")
     require(private_path(directory, directory=True), "expected private publisher records")
     separate(directory, destination, *([inbox] if inbox is not None else []))
     packet = transfer.fetch(PACKET, MAX_BYTES, url=url, ca_file=ca_file, inbox=inbox)
     with locked(destination):
         now = utcnow()
-        issued = verify(packet, public, now)
+        incoming = trust.current_key(public, CHANNEL, destination, packet)
+        issued = verify(packet, incoming, now)
         require(now - issued <= timedelta(minutes=max_minutes), "stale status transfer")
         job = packet["report"]
         records.check_offsite_binding(directory, job["publisher_sha256"], job)
         output = destination / PACKET
         previous = records.read(output)
+        prior = trust.previous_key(public, CHANNEL, destination, previous, incoming)
         if previous:
-            verify(previous, public, now)
+            verify(previous, prior, now)
             if previous == packet:
                 return dict(status="unchanged", issued_at=packet["issued_at"])
             check_progress(previous, packet)
-        records.save(output, packet)
+        trust.save_packet(public, CHANNEL, destination, packet)
     return dict(status="received", issued_at=packet["issued_at"])
 
 
@@ -115,7 +122,7 @@ def health(directory, path, now, report, max_hours, public, max_minutes):
         return
     with path.open("rb") as stream:
         packet = transfer.decode(stream.read(MAX_BYTES + 1), MAX_BYTES)
-    issued = verify(packet, public, now)
+    issued = verify(packet, trust.current_key(public, CHANNEL, path.parent, packet), now)
     age = now - issued
     report["offsite_status_age_seconds"] = int(age.total_seconds())
     if age > timedelta(minutes=max_minutes):
@@ -131,10 +138,13 @@ def main():
     send.add_argument("--status-dir", type=Path, required=True)
     send.add_argument("--key-dir", type=Path, required=True)
     send.add_argument("--outbox", type=Path, required=True)
+    send.add_argument("--trust-dir", type=Path, help="local signing policy directory")
     get = commands.add_parser("receive", allow_abbrev=False)
     get.add_argument("--records", type=Path, required=True)
     get.add_argument("--destination", type=Path, required=True)
-    get.add_argument("--public-key", required=True, help="pinned status signing public key in hex")
+    pins = get.add_mutually_exclusive_group(required=True)
+    pins.add_argument("--public-key", help="pinned Ed25519 key in hex")
+    pins.add_argument("--trust-dir", type=Path, dest="public_key", help="local verification policy directory")
     source = get.add_mutually_exclusive_group(required=True)
     source.add_argument("--url")
     source.add_argument("--inbox", type=Path)
@@ -148,13 +158,13 @@ def main():
         return 0
     if args.every_minutes is not None and not 1 <= args.every_minutes <= 10080:
         parser.error("invalid polling interval")
-    if args.action == "receive" and ((args.ca_file and not args.url) or not PUBLIC.fullmatch(args.public_key)
+    if args.action == "receive" and ((args.ca_file and not args.url) or not trust.valid_pin(args.public_key)
                                      or not 1 <= args.max_age_minutes <= 10080):
         parser.error("check the HTTPS CA, pinned public key and maximum transfer age")
     while True:
         try:
             if args.action == "publish":
-                result = publish(args.status_dir, args.key_dir, args.outbox)
+                result = publish(args.status_dir, args.key_dir, args.outbox, trust_dir=args.trust_dir)
             else:
                 result = receive(args.records, args.destination, args.public_key, url=args.url,
                                  ca_file=args.ca_file, inbox=args.inbox, max_minutes=args.max_age_minutes)

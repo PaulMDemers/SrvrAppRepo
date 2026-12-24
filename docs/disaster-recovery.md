@@ -445,11 +445,9 @@ A valid inventory atomically replaces the accepted file. Verification
 errors leave the previous file intact. The signer and receiver use their
 previous signed files to reject older transfers, earlier snapshots,
 decreasing reservations and conflicting receipts for the same snapshot.
-Protect both files across restarts. Keep UTC clocks synchronized. For
-rotation, pause delivery, preserve the old files and public key, create
-new directories and a new signing key, and provision the new pin through
-a trusted channel. Compare the first new inventory with the previous one
-and your independent generation floors before switching recovery jobs.
+Protect both files across restarts. Keep UTC clocks synchronized.
+[Enroll the existing directories](#rotate-and-revoke-transfer-signing-keys)
+before changing the receipt signing key to preserve ordering checks.
 
 ### Recover from an encrypted replica
 
@@ -642,12 +640,9 @@ schedule and keep both hosts' UTC clocks synchronized.
 Protect the accepted file and the signer's previous output across restarts.
 They record the newest accepted state. A failed transfer leaves the prior
 accepted report in place. Check worker failures immediately even if that
-report is still fresh. For planned key rotation, pause both jobs, retain
-the old files, generate a new key in a fresh directory and provision the
-new pin separately. Use fresh outbox and destination directories. Compare
-the first new report with the previous attempt and recovery floors before
-switching monitoring. Never discard a pin or a previous result to silence
-an error.
+report is still fresh. For [key rotation](#rotate-and-revoke-transfer-signing-keys),
+keep both directories in place. Never discard a pin or a previous result
+to silence an error.
 
 ### Monitor off-site drill health
 
@@ -693,6 +688,101 @@ retention pin if necessary.
   A `schedule` error can prevent status updates. Check startup permissions,
   locking and clock synchronization. Confirm a successful retry and the
   resolved alert before treating the incident as closed.
+
+### Rotate and revoke transfer signing keys
+
+Manage the two channels independently. Use a distinct signing key per
+channel and a separate private trust directory per endpoint.
+
+| Channel | Signing command | Sender | Receiver |
+| --- | --- | --- | --- |
+| `receipts` | `backup_receipts.py` | Publisher | Recovery host |
+| `status` | `backup_status.py` | Recovery host | Publisher |
+
+**Enroll each endpoint once.** Upgrade and pause the affected workers.
+On each host set `packets` to its existing owner-only `--outbox` or
+`--destination` directory and `trust` to a new path outside it. Confirm
+`CURRENT` against the independently provisioned public key. This example
+uses receipts. Set `channel=status` for drill reports.
+
+```sh
+channel=receipts
+.venv/bin/python backup_trust.py init "$channel" "$trust" \
+    --packet-dir "$packets" --public-key "$CURRENT"
+.venv/bin/python backup_trust.py show "$channel" "$trust"
+```
+
+Enrollment verifies the signature of any existing packet. Preserve the
+policy, the local `.managed-*.json` enrollment marker and the latest packet
+together. Keep paths stable. Expose only the signed packet through the
+exchange. Resume the workers with the following changes.
+
+| Command | Local configuration |
+| --- | --- |
+| `publish` | Add `--trust-dir "$trust"` and keep `--key-dir` on the sender. |
+| `receive` | Replace `--public-key` with `--trust-dir "$trust"` on the receiver. |
+| `backup_offsite_drill.py` and `backup_replica.py verify/drill/restore` | Replace `--receipt-key` with `--receipt-trust-dir "$trust"` on the recovery host. |
+| `release.py health` and `renew-due --monitor` | Keep `--offsite-drill-status` and replace `--offsite-drill-key` with `--offsite-drill-trust-dir "$trust"` on the publisher. |
+
+The updated commands refuse single-key operation on enrolled endpoints.
+Policies are local. Apply changes separately to each host, including
+standby receivers. A host still running older software or using a separate
+single-key configuration will not learn about revocation.
+
+**Planned handoff**
+
+1. On the sender generate a key in a fresh private directory with
+   `.venv/bin/python backup_receipts.py keygen "$new_keys"` or
+   `.venv/bin/python backup_status.py keygen "$new_keys"`. Provision the
+   full 64-character `public_key` as `NEXT` through an independent trusted
+   channel. Keep the private key on the sender.
+2. Run the following on the receiver first, then on the sender. Staging
+   permits verification with either key. Only the active key may sign.
+
+   ```sh
+   .venv/bin/python backup_trust.py stage "$channel" "$trust" --public-key "$NEXT"
+   ```
+
+3. On the sender stop the signing worker, activate the replacement and
+   restart publishing with `--key-dir "$new_keys"` and the same outbox
+   and trust directory.
+
+   ```sh
+   .venv/bin/python backup_trust.py activate "$channel" "$trust" --public-key "$NEXT"
+   ```
+
+4. On the receiver confirm a successful delivery. Run `show` and check
+   that `packet_key` equals `NEXT`. This identifies the local signature
+   only. Check freshness and the normal drill or monitoring results too.
+   Once the receiver accepts the staged signer, an old signer cannot
+   replace its packet. Run the same `activate` command on the receiver
+   to retire the previous pin. Retire the old private key under your
+   key custody procedure.
+
+**Emergency revocation**
+
+Stop the affected jobs. Revoke the suspected key immediately on each
+receiver, then on the sender. Verify the `revoked` list on each host.
+
+```sh
+.venv/bin/python backup_trust.py revoke "$channel" "$trust" --public-key "$SUSPECT"
+.venv/bin/python backup_trust.py show "$channel" "$trust"
+```
+
+Revoking a staged key cancels its use. Revoking the active key blocks
+signing and live verification until a replacement is explicitly activated.
+Retired and revoked keys cannot be staged again. An invalid status signature
+raises `offsite-status-invalid`. An enrolled drill rechecks its inventory
+even between scheduled restores and reports a selection failure on rejection.
+
+Investigate accepted results against independent receipts, generation
+floors and drill records. A revocation cannot undo earlier actions. Once
+the hosts are trusted, provision a fresh key and stage and activate it on
+**both** hosts before resuming delivery. Confirm the new signature,
+repeat the restore drill and check publisher health. The exact previous
+packet can still serve as a checkpoint for ordering checks. It cannot
+authorize recovery or establish health under a revoked key. If the file is
+missing or damaged, investigate and recover trusted state before retrying.
 
 ## Restore and cut over
 

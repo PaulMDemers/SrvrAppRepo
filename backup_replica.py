@@ -16,6 +16,7 @@ import tempfile
 import backup
 import backup_receipts
 import backup_state as records
+import backup_trust
 import release
 from release import require
 from release_monitor import private_path
@@ -169,6 +170,7 @@ def recover(folder, ledger, *, identity=None, scratch=None, destination=None,
     require(private_path(folder, directory=True), "expected a private replica directory")
     require(not ledger.resolve().is_relative_to(folder.resolve()), "use an independent replica receipt")
     if receipt_key is None:
+        backup_trust.require_unmanaged(ledger.parent, backup_trust.RECEIPTS)
         require(snapshot_id is None, "select a snapshot only with a receipt key")
         saved = records.replica_receipt(ledger)
     else:
@@ -213,7 +215,10 @@ def main():
         command.add_argument("folder", type=Path)
         if action != "init":
             command.add_argument("--receipt", type=Path, required=True)
-            command.add_argument("--receipt-key", help="pinned public key for a signed receipt inventory")
+            pins = command.add_mutually_exclusive_group()
+            pins.add_argument("--receipt-key", help="pinned public key for a signed receipt inventory")
+            pins.add_argument("--receipt-trust-dir", dest="receipt_key", type=Path,
+                              help="local receipt verification policy directory")
             command.add_argument("--snapshot-id", help="select a retained snapshot from a signed inventory")
         if action in ("drill", "restore"):
             command.add_argument("--identity", type=Path, required=True)
