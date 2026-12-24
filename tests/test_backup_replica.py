@@ -15,6 +15,8 @@ import backup_maintenance as maintenance
 import backup_replica as replica
 import backup_schedule as schedule
 import backup_state
+import publisher
+import publisher_feed as feeds
 import release
 import repo
 
@@ -100,6 +102,29 @@ class ReplicaTest(unittest.TestCase):
 
     def receipt(self, name):
         return self.records / ("replica-" + name + ".json")
+
+    def test_policy_only_change_captured_and_checked_off_site(self):
+        self.base = shutil.copytree(self.base, self.root / "publisher", symlinks=True)
+        first = feeds.manage(self.base, origin="https://updates.example")
+        old = self.run_due()["replica_id"]
+        self.now += timedelta(minutes=1)
+        self.assertEqual(self.run_due()["status"], "not-due")
+        publisher.change(self.base, "revoke", release=("example.hello", "1.0.0", 1))
+        report = self.run_due()
+        self.assertTrue(report["captured"])
+        name = report["replica_id"]
+        trust = json.loads(self.receipt(name).read_bytes())["coverage"]["publisher_trust"]
+        self.assertEqual(trust["sequence"], first.sequence + 1)
+        args = dict(identity=self.identity, scratch=self.scratch, feed_sha256=trust["digest"])
+        dest = self.root / "restored"
+        with self.assertRaisesRegex(ValueError, "publisher feed differs"):
+            replica.recover(self.remote, self.receipt(old), destination=dest, **args)
+        self.assertFalse(dest.exists())
+        result = replica.recover(self.remote, self.receipt(name), destination=dest, **args)
+        self.assertEqual(result["publisher_trust"], trust)
+        self.assertEqual(feeds.manage(dest / "publisher").sequence, first.sequence + 2)
+        with self.assertRaisesRegex(ValueError, "rollback"):
+            schedule.check_coverage(result, dict(result, publisher_trust=dict(trust, sequence=1)))
 
     def test_scheduled_cli_and_recovery_without_publisher_or_local_copy(self):
         cmd = [sys.executable, repo.HERE / "backup_schedule.py", self.base, self.local,

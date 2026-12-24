@@ -10,6 +10,7 @@ import tempfile
 import repo
 import release as channels
 import publisher_io as durable
+import publisher_feed as feeds
 
 
 def retained_archives(base, catalog, keep):
@@ -52,6 +53,8 @@ def change(base, action, *, release=None, keep=()):
                    for field in release):
                 raise ValueError("invalid package release")
             if (package, version, str(revision)) in policy.revoked:
+                if "publisher_feed" in catalog:
+                    feeds.expose(base, feeds.current(state, catalog))
                 return policy
             data += f"revoke {package} {version} {revision}\n".encode("ascii")
         elif action == "rotate":
@@ -81,6 +84,8 @@ def change(base, action, *, release=None, keep=()):
         else:
             raise ValueError("invalid publisher operation")
         result = repo.Policy(data, scope, owner)
+        if "publisher_feed" in catalog:
+            return feeds.issue(base, catalog, result).policy
         catalog["publisher_policy"] = data.decode("ascii")
         repo.replace(state / "catalog.json", json.dumps(catalog).encode())
         return result
@@ -98,8 +103,19 @@ def main():
     revoke.add_argument("version")
     revoke.add_argument("revision")
     commands.add_parser("export", help="write a new public pin file").add_argument("output", type=Path)
+    commands.add_parser("feed-init", help="enable signed policy distribution").add_argument("origin")
+    commands.add_parser("feed-renew", help="renew the signed policy")
+    recovery = commands.add_parser("feed-recover", help="replace the authority using a trusted checkpoint")
+    recovery.add_argument("checkpoint", type=Path)
+    recovery.add_argument("--sha256", required=True)
     args = parser.parse_args()
     try:
+        if args.action.startswith("feed-"):
+            feed = feeds.manage(args.base.resolve(), origin=getattr(args, "origin", None),
+                                checkpoint=getattr(args, "checkpoint", None), expected=getattr(args, "sha256", None))
+            print(json.dumps(dict(path=str(args.base / "public" / feeds.NAME), sha256=feed.digest,
+                                  authority=feed.authority, sequence=feed.sequence, expires=feed.expires.isoformat())))
+            return
         release = (args.id, args.version, args.revision) if args.action == "revoke" else None
         policy = change(args.base.resolve(), args.action, release=release,
                         keep=getattr(args, "keep", ()))

@@ -64,6 +64,29 @@ class ReceiptTransferTest(unittest.TestCase):
         with patch.object(receipts, "utcnow", return_value=self.now):
             return receipts.receive(**(args | changes))
 
+    def test_signed_receipts_require_consistent_policy_history(self):
+        coverage = dict(bootstrap_root_sha256="0" * 64, root_sha256="0" * 64,
+                        working_timestamp_sha256="1" * 64, scope="profile",
+                        generation=1, root_version=1, stores={})
+        prior = dict(sequence=3, digest="a" * 64, history=["1" * 64])
+        current = dict(sequence=4, digest="b" * 64, history=["1" * 64, "2" * 64])
+        def update(name, trust):
+            item = records.read(self.ledger(name))
+            item["coverage"] = dict(coverage, publisher_trust=trust)
+            records.save(self.ledger(name), item)
+
+        update(self.first, prior)
+        for invalid in (dict(current, sequence=2), dict(current, sequence=3),
+                        dict(current, history=["2" * 64]), dict(current, sequence=True)):
+            update(self.latest, invalid)
+            with self.assertRaisesRegex(ValueError, "publisher trust"):
+                self.publish()
+        update(self.latest, current)
+        self.publish()
+        self.receive()
+        packet = receipts.load(self.output, self.pin, self.now)
+        self.assertEqual(packet["receipts"][self.latest]["coverage"]["publisher_trust"], current)
+
     def test_backfill_and_retirement_with_archived_evidence(self):
         self.assertEqual(self.publish()["count"], 2)
         self.assertNotIn(b"/private/", self.packet.read_bytes())

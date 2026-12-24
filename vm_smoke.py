@@ -19,6 +19,7 @@ import time
 
 import repo
 import publisher
+import publisher_feed as feeds
 import mirror_tls
 import pack_tree
 
@@ -75,6 +76,8 @@ def system_iso(base, policy, live=False, source=None, power=False, omit_key=Fals
             dst.add(build / "srvrapprepo/cut.elf", arcname="./cut")
         if live and not omit_key:
             key = client / "srvpkg-system.pub" if client else base / "private/publisher.hex"
+            if not client and (base / "public" / feeds.NAME).exists():
+                key = base / "public" / feeds.NAME
             key.chmod(0o644)
             dst.add(key, arcname="./etc/srvpkg-system.pub")
         if source:
@@ -740,6 +743,8 @@ def live_system(base, power=False):
 def live_repository(base, origin, automatic=False, tree=False):
     repo.publish(base, [pack_tree.build(base) if tree else repo.hello(base, 1)])
     source = repo.system_config(base, origin)
+    if automatic:
+        feeds.manage(base, origin=origin)
     iso = system_iso(base, None, live=True, source=source)
     disk = base / "remote.exfat"
     if automatic:
@@ -750,7 +755,7 @@ def live_repository(base, origin, automatic=False, tree=False):
         })
         disk.write_bytes(image.data)
         boot(base, disk, iso, live="automatic")
-        print("PASS: supervised system upgrade, opt-in, refresh only, preview, rollback and disable")
+        print("PASS: supervised system upgrade, opt-in, preview, rollback, signed rotation and emergency repair")
         return
     shutil.copyfile(repo.OS / "build/srvros.exfat", disk)
     if tree:
@@ -807,6 +812,7 @@ def live_commands(base, send, phase, startup):
             send(auto + "status", b"Automatic system updates: disabled.", ok)
             send(auto + "check", b"Automatic system updates are disabled.", b"exited status=1")
             send(auto + "refresh-only", b"Automatic system updates: refresh only.", ok)
+            publisher.change(base, "rotate")
             repo.publish(base, [repo.hello(base, 2)])
             send(auto + "check", b"System repository generation 2", ok)
             send(tool + "check", b"Checked example.system-hello 1.0.0-1", ok)
@@ -825,6 +831,13 @@ def live_commands(base, send, phase, startup):
             send("run /usr/bin/cat /usr/share/system-hello/version", b"System Hello revision 1", ok)
             send("run /fat/bin/sh /fat/repo/disable.sh", b"system-update disabled", ok)
             wait_for_log(send, "svscan.log", b"system-update disabled stop")
+            # A policy-only decision after rollback must repair the package
+            # on the next authorized check, then forbid a second rollback.
+            send(auto + "enable", b"Automatic system updates: installed packages.", ok)
+            publisher.change(base, "revoke", release=("example.system-hello", "1.0.0", 1))
+            send(auto + "check", b"Activated live system generation 4.", ok)
+            send(tool + "check", b"Checked example.system-hello 1.0.0-2", ok)
+            send(tool + "rollback", b"Revoked system package.", b"exited status=1")
             return
         repo.publish(base, [], rotate=True)
         repo.publish(base, [repo.hello(base, 2)])

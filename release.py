@@ -23,6 +23,7 @@ import release_monitor as monitor
 import release_storage as storage
 import repo
 import publisher_io as durable
+import publisher_feed as feeds
 
 CHANNELS = ("development", "testing", "stable")
 DEFAULT_KEEP = 3
@@ -271,9 +272,11 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0,
     require(within_hours is None or (action == "renew" and 1 <= within_hours < 24),
             "renewal window must be between 1 and 23 hours")
     with locked_store(base, store, action) as (publisher, identity):
+        repo.check_feed(base / "private", publisher)
         # A reservation belongs to the publisher, never to a package selection.
         catalog = publisher.copy()
         catalog.pop("publisher_policy", None)
+        catalog.pop("publisher_feed", None)
         floor = catalog.pop("reserved_version", catalog["version"])
         if action in ("promote", "renew"):
             link = store / channel
@@ -347,6 +350,10 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0,
 def renew_due(base, store, within_hours=8):
     """Run one scheduler pass. A broken channel must not starve its peers."""
     results = {}
+    try:
+        feeds.manage(base, automatic=True)
+    except RELEASE_ERRORS as error:
+        results["publisher-feed"] = dict(status="error", error=str(error))
     for channel in CHANNELS:
         try:
             results[channel] = release(base, store, "renew", channel=channel, within_hours=within_hours)
@@ -571,6 +578,18 @@ def health_report(base, store, *, required=(), warn_hours=8, root_warn_days=30, 
             if durable.pending(base / "private") or durable.pending(base / "private/ca"):
                 alerts.append(monitor.alert("publication-pending", "store"))
             report.update(timestamp=now.isoformat(), scope=identity["scope"], publisher_sha256=identity["publisher"])
+            if "publisher_feed" in publisher:
+                try:
+                    feed = feeds.current(base / "private", publisher).fresh(now)
+                    feeds.signing_key(base / "private", feed)
+                    path = base / "public" / feeds.NAME
+                    require(not path.is_symlink() and path.read_bytes() == feed.data, "feed publication pending")
+                    report["publisher_feed"] = dict(sequence=feed.sequence, expires=feed.expires.isoformat(),
+                                                    sha256=feed.digest)
+                    if feed.expires - now <= timedelta(hours=warn_hours):
+                        alerts.append(monitor.alert("publisher-feed-expiring", "publisher", "warning"))
+                except RELEASE_ERRORS:
+                    alerts.append(monitor.alert("publisher-feed-invalid", "publisher"))
             pin = repo.publisher_policy(base / "private", identity["scope"])
             if pin:
                 report["publisher_policy_sha256"] = pin.digest

@@ -16,6 +16,9 @@ public client files and audits both development channels.
 For [publisher interruption recovery, package key rotation and emergency
 revocation](docs/publisher-recovery.md), use the matched SrvrOS policy
 tools. Package signing policy is independent of catalog root rotation.
+For automatic delivery, [enroll a signed publisher feed](docs/publisher-recovery.md#enroll-a-signed-publisher-feed).
+It carries revocations even when a channel cannot be refreshed. Existing
+automatic update preferences control replacement of affected installations.
 
 ## Build a development mirror
 

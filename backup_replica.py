@@ -26,6 +26,13 @@ COVERAGE = ("bootstrap_root_sha256", "scope", "generation", "working_timestamp_s
             "root_version", "root_sha256", "stores")
 
 
+def coverage(item):
+    result = {key: item[key] for key in COVERAGE}
+    if item.get("publisher_trust"):
+        result["publisher_trust"] = item["publisher_trust"]
+    return result
+
+
 def target(folder, *, initialize=False):
     require(private_path(folder, directory=True), "expected a private replica directory")
     path = folder / MARKER
@@ -117,7 +124,7 @@ def transfer(snapshot, item, folder, config, directory, scratch):
                     "snapshot changed during encryption")
             # Keep the release history needed for safe off-site retirement
             # after the corresponding local snapshot receipt has been retired.
-            saved = dict(expected, coverage={key: item[key] for key in COVERAGE},
+            saved = dict(expected, coverage=coverage(item),
                          encrypted_bytes=os.fstat(encrypted.fileno()).st_size,
                          encrypted_sha256=hashlib.file_digest(encrypted, "sha256").hexdigest(), verified=False)
             # Persist the expected digest before exposing the object. After a crash
@@ -166,7 +173,7 @@ def unpack(stream, root):
 
 def recover(folder, ledger, *, identity=None, scratch=None, destination=None,
             minimum_generation=1, channel_floors=(), require_fresh=False,
-            receipt_key=None, snapshot_id=None):
+            receipt_key=None, snapshot_id=None, feed_sha256=None, policy_sha256=None):
     require(private_path(folder, directory=True), "expected a private replica directory")
     require(not ledger.resolve().is_relative_to(folder.resolve()), "use an independent replica receipt")
     if receipt_key is None:
@@ -178,6 +185,9 @@ def recover(folder, ledger, *, identity=None, scratch=None, destination=None,
         name = packet["latest"] if snapshot_id is None else snapshot_id
         require(name in packet["receipts"], "snapshot missing from signed inventory")
         saved = packet["receipts"][name]
+        if destination is not None:
+            latest = packet["receipts"][packet["latest"]]
+            records.check_publisher_history(latest.get("coverage", {}), saved.get("coverage", {}))
         require(target(folder) == saved["target"], "wrong signed replica target")
     if identity is None:
         require(destination is None and scratch is None, "recovery requires an identity")
@@ -204,7 +214,9 @@ def recover(folder, ledger, *, identity=None, scratch=None, destination=None,
                 "replica publisher differs from receipt")
         return backup.recover(root, saved["sha256"], destination=destination,
                               minimum_generation=max(minimum_generation, saved["reserved_generation"]),
-                              channel_floors=channel_floors, require_fresh=require_fresh)
+                              channel_floors=channel_floors, require_fresh=require_fresh,
+                              expected_trust=saved.get("coverage", {}).get("publisher_trust"),
+                              feed_sha256=feed_sha256, policy_sha256=policy_sha256)
 
 
 def main():
@@ -225,6 +237,8 @@ def main():
             command.add_argument("--scratch", type=Path, required=True)
             command.add_argument("--min-generation", type=int, default=1)
             command.add_argument("--min-channel", action="append", default=[])
+            command.add_argument("--policy-sha256")
+            command.add_argument("--feed-sha256")
             command.add_argument("--require-fresh", action="store_true")
         if action == "restore":
             command.add_argument("destination", type=Path)
@@ -237,7 +251,8 @@ def main():
         result = recover(args.folder, args.receipt, identity=args.identity, scratch=args.scratch,
                          destination=getattr(args, "destination", None), minimum_generation=args.min_generation,
                          channel_floors=args.min_channel, require_fresh=args.require_fresh,
-                         receipt_key=args.receipt_key, snapshot_id=args.snapshot_id)
+                         receipt_key=args.receipt_key, snapshot_id=args.snapshot_id,
+                         feed_sha256=args.feed_sha256, policy_sha256=args.policy_sha256)
     print(json.dumps(dict(result, ok=True, action=args.action), sort_keys=True))
 
 

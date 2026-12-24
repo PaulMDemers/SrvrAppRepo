@@ -104,8 +104,15 @@ def audit(path, root, publisher, *, scope="profile", minimum_generation=1, minim
     pinned = public_pin(root, tree)
     authority = Metadata.from_bytes(pinned).signed
     require(isinstance(authority, Root), "expected a public TUF root")
-    pub = public_pin(publisher, tree, 65536)
-    if pub.startswith(repo.PREFIX):
+    pub = public_pin(publisher, tree, repo.FEED_LIMIT)
+    if pub.startswith(repo.FEED):
+        feed = repo.Feed(pub, scope)
+        if fetcher:
+            require(origin == feed.origin, "publisher feed origin mismatch")
+            data = fetcher.download_bytes(origin + "/publisher.feed", repo.FEED_LIMIT)
+            feed = repo.Feed(data, scope, feed.policy.owner).follows(feed)
+        pem = feed.fresh().data
+    elif pub.startswith(repo.PREFIX):
         pem = repo.Policy(pub, scope).data
     else:
         pem = publisher_pem(pub)
@@ -143,6 +150,8 @@ def audit(path, root, publisher, *, scope="profile", minimum_generation=1, minim
         except subprocess.CalledProcessError as exc:
             raise ValueError("package verification failed, check the publisher pin and scope") from exc
     result = release.report(documents, targets, generation, current, delegated, scope, minimum_hours)
+    if pub.startswith(repo.FEED):
+        result.update(publisher_feed_sha256=feed.digest, publisher_sequence=feed.sequence)
     result.update(ok=True, delegated=delegated, pinned_root_version=authority.version,
                   pinned_root_sha256=hashlib.sha256(pinned).hexdigest(),
                   active_root_sha256=hashlib.sha256(documents[f"{current}.root"]).hexdigest(),
