@@ -318,7 +318,8 @@ check the new generation before retrying. Cross-channel promotion rejects
 package downgrades, changes at the same package version and revision, and
 removal of packages the publisher has not withdrawn.
 
-Back up `private/catalog.json` together with the release stores. It tracks
+[Back up the publisher and rehearse recovery](docs/disaster-recovery.md)
+with `backup.py`. Capture `private/catalog.json` together with the release stores. It tracks
 the highest reserved generation, even when renewal leaves the working
 catalog on an older version. A failed switch can skip a generation. Retry
 the operation without lowering the reservation or redirecting links by hand.
@@ -552,6 +553,19 @@ This also detects missing, invalid or future-dated heartbeats and reports
 the last failed monitored pass. Health and one-shot monitoring exit 1 for
 errors and 0 for healthy or warning-only results. The foreground worker
 keeps retrying. Alerting is local. No remote notifications are sent.
+
+### Verify a backup and test a restore
+
+Use the [disaster recovery procedure](docs/disaster-recovery.md) for
+capture, verification, isolated restore tests and cutover. Backups contain
+unencrypted publisher keys. Keep them outside the checkout and all web
+roots on protected storage. Record the backup fingerprint separately.
+
+Run `backup.py verify` with that trusted fingerprint to check the saved
+tree. Use `backup.py drill` to copy it to a private scratch directory,
+check the restored publisher and remove the test copy. Both commands
+report expired metadata. Add `--require-fresh` to fail on expiry. Neither
+command publishes new metadata or switches a channel.
 
 ### Development certificates
 
