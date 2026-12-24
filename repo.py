@@ -684,6 +684,8 @@ def main():
     serve = commands.add_parser("serve", help="serve the public tree on loopback")
     serve.add_argument("--https", action="store_true", help="use the certificate created by tls-init")
     serve.add_argument("--port", type=int)
+    serve.add_argument("--channel", choices=("development", "testing", "stable"),
+                       help="serve a verified promoted channel from this mirror's default release store")
     args = parser.parse_args()
     base = args.base.resolve()
     if args.command == "init":
@@ -725,7 +727,19 @@ def main():
     elif args.command == "check":
         check(base)
     else:
-        handler = partial(SimpleHTTPRequestHandler, directory=str(base / "public"))
+        directory = base / "public"
+        if args.channel:
+            import release as channels
+            store = base / "releases"
+            directory = store / args.channel
+            generation = channels.channel_generation(directory)
+            if not generation:
+                parser.error("promote the channel before serving it")
+            channels.release(base, store, "check", generation)
+            # Promotion can race with the initial link lookup or verification.
+            if channels.channel_generation(directory) != generation:
+                parser.error("channel changed during verification, retry")
+        handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
         port = args.port if args.port is not None else (8443 if args.https else 8080)
         with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
             scheme = "http"

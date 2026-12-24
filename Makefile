@@ -10,13 +10,17 @@ VM_TESTS := vm vm-tree vm-units vm-delegations vm-package-browser vm-system-brow
             vm-dependency-updates vm-missing-dependencies vm-auto-remove vm-auto-clean \
             vm-auto-rollback $(CRASH_TESTS)
 
-.PHONY: build test test-power-media vm-all $(VM_TESTS)
+.PHONY: build reference test test-power-media vm-all $(VM_TESTS)
 build:
 	$(MAKE) -C $(SRVROS) -f Makefile -f $(CURDIR)/packages/postcard/build.mk \
 		-f $(CURDIR)/packages/units/build.mk -f $(CURDIR)/packages/tree/build.mk \
 		build/srvrapprepo/postcard.elf build/srvrapprepo/units.elf build/srvrapprepo/tree.elf \
 		build/examples/hello-bundle/hello.elf build/tools/srvapp-host build/tools/srvpkg-host \
 		build/tests/package-browser-host
+
+REFERENCE ?= build/reference
+reference: build
+	$(PYTHON) reference.py "$(REFERENCE)"
 
 test-power-media: build
 	$(MAKE) -C $(SRVROS) build/tests/exfat-driver
