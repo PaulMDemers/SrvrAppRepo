@@ -9,15 +9,17 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import tarfile
 import time
 
 import backup
+import backup_replica
 import backup_state as records
 import release
 from release import require
 from release_monitor import private_path
 
-ERRORS = (*release.RELEASE_ERRORS, KeyError, TypeError)
+ERRORS = (*release.RELEASE_ERRORS, KeyError, TypeError, tarfile.TarError)
 
 
 def utcnow():
@@ -55,7 +57,8 @@ def check_coverage(older, latest):
                         f"conflicting timestamp for {name}/{channel}")
 
 
-def retention(destination, directory, publisher, latest, *, keep, min_age_hours, pins, prune):
+def retention(destination, directory, publisher, latest, *, keep, min_age_hours, pins, prune,
+              replica_dir=None, replication=None):
     """Only a successfully drilled copy with an independent matching receipt can retire."""
     now = utcnow()
     successful = {}
@@ -88,6 +91,8 @@ def retention(destination, directory, publisher, latest, *, keep, min_age_hours,
             release.exact_tree(path, {"publisher"})
             require(backup.inventory(path / "publisher")["sha256"] == successful[name]["sha256"],
                     f"changed retention candidate {name}")
+            if replication and name >= replication["first"]:
+                backup_replica.check_stored(replica_dir, replication, directory, successful[name], full=True)
         for name in candidates:
             path = destination / name
             retired = destination / (".retiring-" + name)
@@ -98,13 +103,36 @@ def retention(destination, directory, publisher, latest, *, keep, min_age_hours,
     return dict(candidates=candidates, removed=candidates if prune else [], dry_run=not prune)
 
 
+def replicate(state, folder, directory, destination, scratch, latest):
+    config = state["replication"]
+    marker = backup_replica.target(folder)
+    require(config.setdefault("target", marker) == marker, "replica target changed")
+    records.save(directory / records.STATE, state)
+    # Copy the newest first, then catch up any drills missed during an outage.
+    newest = latest["id"]
+    backup_replica.transfer(destination / newest, latest, folder, config, directory, scratch)
+    for path in sorted(directory.glob("snapshot-*.json"), reverse=True):
+        name = path.stem
+        if name < config["first"] or name == newest or name <= config.get("latest", ""):
+            continue
+        require(records.SNAPSHOT.fullmatch(name) and name < newest, "unexpected backup receipt")
+        item = receipt(directory, name, state["publisher_sha256"])
+        if item.get("drilled_at"):
+            backup_replica.transfer(destination / name, item, folder, config, directory, scratch)
+    config["latest"] = newest
+
+
 def run(source, destination, directory, scratch, *, interval_hours=24, keep=7, min_age_hours=72,
-        pins=(), prune=False, extra=()):
+        pins=(), prune=False, extra=(), replica_dir=None, recipient=None):
     require(1 <= interval_hours <= 87600 and keep >= 1 and 0 <= min_age_hours <= 87600,
             "invalid backup interval, retention count or age")
     require(type(prune) is bool, "expected explicit boolean for pruning")
     source = source.resolve()
     paths = [destination, directory, scratch]
+    require((replica_dir is None) == (recipient is None), "provide both --replica-dir and --recipient")
+    if replica_dir is not None:
+        require(records.RECIPIENT.fullmatch(recipient), "expected a native age public recipient")
+        paths.append(replica_dir)
     stores = list(backup.directories(source, extra).values())
     for index, path in enumerate(paths):
         require(not path.is_symlink(), "use direct paths for backup, records and scratch")
@@ -122,9 +150,16 @@ def run(source, destination, directory, scratch, *, interval_hours=24, keep=7, m
             require(not any(directory.glob("snapshot-*.json")), "missing schedule state, review receipts")
             state = dict(schema=1, publisher_sha256=publisher, destination=location)
         require(state["destination"] == location, "record directory belongs to a different backup destination")
-        phase = "backup"
+        phase = "replication"
         try:
             now = utcnow()
+            config = state.get("replication")
+            if config:
+                require(replica_dir is not None and str(replica_dir.resolve()) == config["directory"]
+                        and recipient == config["recipient"], "restore the configured replica directory and recipient")
+            elif replica_dir is not None:
+                backup_replica.validate_recipient(recipient)
+            phase = "backup"
             require(private_path(destination, directory=True), "expected a private backup destination")
             current = state.get("backup")
             last_drill = state.get("drill")
@@ -159,7 +194,12 @@ def run(source, destination, directory, scratch, *, interval_hours=24, keep=7, m
                 path = destination / name
                 require(private_path(path, directory=True) and private_path(path / "publisher", directory=True),
                         "missing latest backup")
-                if not state.get("failure") and last_drill and last_drill["id"] == name:
+                ready = replica_dir is None or (config and config.get("latest") == name)
+                if ready and not state.get("failure") and last_drill and last_drill["id"] == name:
+                    if config:
+                        phase = "replication"
+                        require(backup_replica.target(replica_dir) == config["target"], "replica target changed")
+                        backup_replica.check_stored(replica_dir, config, directory, item, full=False)
                     return dict(status="not-due", backup=current, drill=last_drill)
 
             phase = "drill"
@@ -171,12 +211,20 @@ def run(source, destination, directory, scratch, *, interval_hours=24, keep=7, m
             item["drilled_at"] = completed.isoformat()
             records.save(directory / (name + ".json"), item)
             state["drill"] = dict(id=name, timestamp=item["drilled_at"])
+            if replica_dir is not None:
+                phase = "replication"
+                if not config:
+                    state["replication"] = dict(directory=str(replica_dir.resolve()), recipient=recipient, first=name)
+                replicate(state, replica_dir, directory, destination, scratch, item)
             phase = "retention"
             plan = retention(destination, directory, publisher, name, keep=keep, min_age_hours=min_age_hours,
-                             pins=pins, prune=prune)
+                             pins=pins, prune=prune, replica_dir=replica_dir, replication=state.get("replication"))
             state["failure"] = None
             records.save(directory / records.STATE, state)
-            return dict(status="completed", captured=due, backup=current, drill=state["drill"], retention=plan)
+            result = dict(status="completed", captured=due, backup=current, drill=state["drill"], retention=plan)
+            if replica_dir is not None:
+                result["replica_id"] = name
+            return result
         except ERRORS as error:
             state["failure"] = phase
             records.save(directory / records.STATE, state)
@@ -191,6 +239,8 @@ def main():
     parser.add_argument("destination", type=Path)
     parser.add_argument("--records", type=Path, required=True, help="separate trusted receipt directory")
     parser.add_argument("--scratch", type=Path, required=True, help="private restore drill workspace")
+    parser.add_argument("--replica-dir", type=Path, help="initialized, mounted off-site storage")
+    parser.add_argument("--recipient", help="native age public recipient for the replica")
     parser.add_argument("--store", action="append", default=[], metavar="NAME=PATH")
     parser.add_argument("--interval-hours", type=int, default=24, help="minimum hours between captures (default 24)")
     parser.add_argument("--every-minutes", type=int, help="poll in the foreground instead of checking once")
@@ -199,6 +249,9 @@ def main():
     parser.add_argument("--pin", action="append", default=[], help="protect a drilled snapshot ID, repeatable")
     parser.add_argument("--prune", action="store_true", help="delete eligible backups after a successful drill")
     args = parser.parse_args()
+    if (args.replica_dir is None) != (args.recipient is None) or (
+            args.recipient is not None and not records.RECIPIENT.fullmatch(args.recipient)):
+        parser.error("use --replica-dir with --recipient and a native age public key")
     if args.every_minutes is not None and not 1 <= args.every_minutes <= 60 * args.interval_hours:
         parser.error("poll interval must be positive and at most the capture interval")
     if not 1 <= args.interval_hours <= 87600 or args.keep < 1 or not 0 <= args.min_age_hours <= 87600:
@@ -207,7 +260,7 @@ def main():
         try:
             result = run(args.source, args.destination, args.records, args.scratch, interval_hours=args.interval_hours,
                          keep=args.keep, min_age_hours=args.min_age_hours, pins=args.pin,
-                         prune=args.prune, extra=args.store)
+                         prune=args.prune, extra=args.store, replica_dir=args.replica_dir, recipient=args.recipient)
         except ERRORS as error:
             result = dict(status="error", phase="schedule", error=str(error))
         print(json.dumps(result, sort_keys=True), flush=True)

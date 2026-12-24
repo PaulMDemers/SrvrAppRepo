@@ -10,11 +10,21 @@ from release_monitor import alert, private_path
 
 STATE = "backup-status.json"
 SNAPSHOT = re.compile(r"snapshot-[0-9]{8}T[0-9]{12}Z")
-FAILURES = {"backup": "backup-failed", "drill": "restore-drill-failed", "retention": "backup-retention-failed"}
+RECIPIENT = re.compile(r"age1[02-9ac-hj-np-z]{58}")
+FAILURES = {"backup": "backup-failed", "drill": "restore-drill-failed", "retention": "backup-retention-failed",
+            "replication": "backup-replication-failed"}
 
 
 def snapshot_id(when):
     return when.strftime("snapshot-%Y%m%dT%H%M%S%fZ")
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def save(path, data):
@@ -30,6 +40,7 @@ def save(path, data):
             stream.flush()
             os.fsync(stream.fileno())
         candidate.replace(path)
+    sync_directory(path.parent)
 
 
 def read(path):
@@ -52,6 +63,19 @@ def timestamp(text):
     return when
 
 
+def replica_receipt(path):
+    item = read(path)
+    if (not item or item.get("verified") is not True or not SNAPSHOT.fullmatch(str(item.get("id")))
+            or not RECIPIENT.fullmatch(str(item.get("recipient")))
+            or not re.fullmatch("[a-f0-9]{32}", str(item.get("target")))
+            or any(not re.fullmatch("[a-f0-9]{64}", str(item.get(k)))
+                   for k in ("sha256", "encrypted_sha256", "publisher_sha256"))
+            or type(item.get("encrypted_bytes")) is not int or item["encrypted_bytes"] < 1
+            or type(item.get("reserved_generation")) is not int or not 1 <= item["reserved_generation"] <= 2147483647):
+        raise ValueError("invalid or unverified replica receipt")
+    return item
+
+
 def load(records, publisher):
     if not private_path(records, directory=True):
         return None
@@ -61,6 +85,15 @@ def load(records, publisher):
     if (state.get("publisher_sha256") != publisher or not isinstance(state.get("destination"), str)
             or state.get("failure") not in (None, *FAILURES)):
         raise ValueError("invalid or mismatched backup state")
+    replica = state.get("replication")
+    if replica is not None:
+        if (not isinstance(replica, dict) or not isinstance(replica.get("directory"), str)
+                or not RECIPIENT.fullmatch(str(replica.get("recipient")))
+                or not SNAPSHOT.fullmatch(str(replica.get("first")))
+                or ("target" in replica and not re.fullmatch("[a-f0-9]{32}", str(replica["target"])))
+                or ("latest" in replica and ("target" not in replica
+                    or not SNAPSHOT.fullmatch(str(replica["latest"])) or replica["latest"] < replica["first"]))):
+            raise ValueError("invalid replication configuration")
     for key in ("backup", "drill"):
         item = state.get(key)
         if item is None:
@@ -92,6 +125,16 @@ def health(records, now, report, max_backup_hours, max_drill_hours):
             raise ValueError("backup receipt mismatch")
         if tested and current["id"] != tested["id"] and state.get("failure") != "drill":
             alerts.append(alert("restore-drill-pending", "backup", "warning"))
+        replica = state.get("replication")
+        if replica:
+            summary["replica_id"] = replica.get("latest")
+            if replica.get("latest") == current["id"]:
+                copy = replica_receipt(records / ("replica-" + current["id"] + ".json"))
+                if (any(copy[k] != saved[k] for k in ("id", "publisher_sha256", "sha256", "reserved_generation"))
+                        or any(copy[k] != replica.get(k) for k in ("target", "recipient"))):
+                    raise ValueError("replica receipt mismatch")
+            elif not state.get("failure"):
+                alerts.append(alert("backup-replication-pending", "backup", "warning"))
     for key, code, limit in (("backup", "backup", max_backup_hours), ("drill", "restore-drill", max_drill_hours)):
         item = state.get(key)
         if item is None:

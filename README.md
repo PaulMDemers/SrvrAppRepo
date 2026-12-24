@@ -594,6 +594,21 @@ recent. Keep `--backup-records` on each monitored invocation for alert
 deduplication and recovery reporting. Health reads receipts without
 opening the backup volume. Use a drill to test actual recoverability.
 
+### Replicate encrypted backups
+
+For an [encrypted off-site copy](docs/disaster-recovery.md#replicate-encrypted-backups),
+initialize a private directory on a mounted remote filesystem. Pass
+`--replica-dir` and a native `age` public key via `--recipient` to the
+scheduler. The publisher encrypts each successfully drilled snapshot,
+reads back the ciphertext and stores a separate trusted receipt. Keep the
+recovery identity offline. Local snapshots and recovery scratch still
+require encrypted storage.
+
+Use `backup_replica.py verify` to check a replica without the private
+key. Rehearse decryption with `backup_replica.py drill` on the recovery
+host before enabling local pruning. Install `age` and `age-keygen` on the
+test host to run all of `tests.test_backup_replica`.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a
