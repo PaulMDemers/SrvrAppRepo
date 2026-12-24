@@ -626,6 +626,19 @@ the newest 30 copies, snapshots under 30 days old, local copies, pins and
 legacy replicas without recorded release history. Health checks using
 `--backup-records` report failed or overdue verification after enrollment.
 
+### Authenticate backup receipts
+
+Use [signed receipt transfer](docs/disaster-recovery.md#transfer-authenticated-backup-receipts)
+to deliver the publisher's verified replica inventory to the recovery host.
+The publisher signs the complete inventory with a dedicated Ed25519 key.
+The receiver checks its pinned public key, publisher fingerprint, replica
+target, freshness and ordering before replacing the accepted file.
+
+The recovery host can pull from HTTPS or a mounted exchange. Pass
+`--receipt-key HEX` to off-site drills and manual replica recovery to
+verify the signed inventory locally. Use a different key and directory
+for the return flow of drill reports.
+
 ### Schedule off-site restore drills
 
 Run [the off-site drill job](docs/disaster-recovery.md#automate-off-site-restore-drills)

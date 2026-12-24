@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 
 import backup
+import backup_receipts
 import backup_state as records
 import release
 from release import require
@@ -163,10 +164,19 @@ def unpack(stream, root):
 
 
 def recover(folder, ledger, *, identity=None, scratch=None, destination=None,
-            minimum_generation=1, channel_floors=(), require_fresh=False):
+            minimum_generation=1, channel_floors=(), require_fresh=False,
+            receipt_key=None, snapshot_id=None):
     require(private_path(folder, directory=True), "expected a private replica directory")
     require(not ledger.resolve().is_relative_to(folder.resolve()), "use an independent replica receipt")
-    saved = records.replica_receipt(ledger)
+    if receipt_key is None:
+        require(snapshot_id is None, "select a snapshot only with a receipt key")
+        saved = records.replica_receipt(ledger)
+    else:
+        packet = backup_receipts.load(ledger, receipt_key, backup_receipts.utcnow())
+        name = packet["latest"] if snapshot_id is None else snapshot_id
+        require(name in packet["receipts"], "snapshot missing from signed inventory")
+        saved = packet["receipts"][name]
+        require(target(folder) == saved["target"], "wrong signed replica target")
     if identity is None:
         require(destination is None and scratch is None, "recovery requires an identity")
         checked_copy(folder, saved)
@@ -203,6 +213,8 @@ def main():
         command.add_argument("folder", type=Path)
         if action != "init":
             command.add_argument("--receipt", type=Path, required=True)
+            command.add_argument("--receipt-key", help="pinned public key for a signed receipt inventory")
+            command.add_argument("--snapshot-id", help="select a retained snapshot from a signed inventory")
         if action in ("drill", "restore"):
             command.add_argument("--identity", type=Path, required=True)
             command.add_argument("--scratch", type=Path, required=True)
@@ -215,11 +227,12 @@ def main():
     if args.action == "init":
         result = dict(target=target(args.folder, initialize=True))
     elif args.action == "verify":
-        result = recover(args.folder, args.receipt)
+        result = recover(args.folder, args.receipt, receipt_key=args.receipt_key, snapshot_id=args.snapshot_id)
     else:
         result = recover(args.folder, args.receipt, identity=args.identity, scratch=args.scratch,
                          destination=getattr(args, "destination", None), minimum_generation=args.min_generation,
-                         channel_floors=args.min_channel, require_fresh=args.require_fresh)
+                         channel_floors=args.min_channel, require_fresh=args.require_fresh,
+                         receipt_key=args.receipt_key, snapshot_id=args.snapshot_id)
     print(json.dumps(dict(result, ok=True, action=args.action), sort_keys=True))
 
 

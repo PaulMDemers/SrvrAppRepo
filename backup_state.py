@@ -65,8 +65,12 @@ def timestamp(text):
 
 
 def replica_receipt(path):
-    item = read(path)
-    if (not item or item.get("verified") is not True or not SNAPSHOT.fullmatch(str(item.get("id")))
+    return validate_replica_receipt(read(path))
+
+
+def validate_replica_receipt(item):
+    if (not isinstance(item, dict) or item.get("schema") != 1
+            or item.get("verified") is not True or not SNAPSHOT.fullmatch(str(item.get("id")))
             or not RECIPIENT.fullmatch(str(item.get("recipient")))
             or not re.fullmatch("[a-f0-9]{32}", str(item.get("target")))
             or any(not re.fullmatch("[a-f0-9]{64}", str(item.get(k)))

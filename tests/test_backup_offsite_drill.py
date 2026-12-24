@@ -14,10 +14,12 @@ import unittest
 from unittest.mock import patch
 
 import backup_offsite_drill as drill
+import backup_receipts as receipts
 import backup_replica
 import backup_schedule
 import backup_state as records
 import backup_status as transfer
+import backup_transfer
 import release
 import repo
 
@@ -178,6 +180,36 @@ class OffsiteDrillTest(unittest.TestCase):
         records.save(self.path, records.offsite_status(self.status / records.OFFSITE_STATUS))
         self.health(*flags, status=1)
         self.assertEqual(self.alerts, {"offsite-status-invalid"})
+
+    def test_signed_inventory_only_drill_and_manual_restore(self):
+        keys, exchange, accepted = [self.root / name for name in ("keys", "exchange", "accepted")]
+        for path in (exchange, accepted):
+            path.mkdir(mode=0o700)
+        public = backup_transfer.keygen(keys, receipts.KEY)["public_key"]
+        saved = records.replica_receipt(self.ledger)
+        receipts.publish(self.trusted, keys, exchange)
+        receipts.receive(accepted, public, saved["publisher_sha256"], saved["target"], inbox=exchange)
+        self.assertEqual(list(accepted.iterdir()), [accepted / receipts.PACKET])
+        self.trusted = accepted
+        self.now = datetime.now(timezone.utc)
+        first = self.run_due(receipt_key=public)
+        self.assertEqual(first["status"], "completed", first)
+        self.assertEqual(first["last_success"]["id"], self.name)
+        restored = self.root / "restored"
+        cmd = [sys.executable, backup_replica.__file__, "restore", self.remote, restored,
+               "--receipt", accepted / receipts.PACKET, "--receipt-key", public, "--snapshot-id", self.name,
+               "--identity", self.key, "--scratch", self.scratch, "--min-channel", "releases/stable=1"]
+        self.assertEqual(json.loads(subprocess.check_output(cmd, timeout=60))["sha256"], saved["sha256"])
+        self.assertTrue((restored / "publisher/releases/stable").is_symlink())
+        self.now += timedelta(hours=2)
+        with patch.object(backup_replica, "recover", side_effect=AssertionError("unexpected decryption")):
+            failed = self.run_due(receipt_key=public, force=True)
+            self.assertEqual(failed["phase"], "selection")
+            self.assertEqual(failed["last_success"], first["last_success"])
+            self.assertEqual(self.run_due(receipt_key="0" * 64)["phase"], "selection")
+            for plain in (self.ledger, self.ledger.parent / records.STATE):
+                shutil.copy2(plain, accepted / plain.name)
+            self.assertEqual(self.run_due()["phase"], "selection")
 
     def test_interruption_and_concurrent_job(self):
         with patch.object(backup_replica, "recover", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
