@@ -451,27 +451,115 @@ receipt. Expired metadata produces a warning by default. Add
 After an abrupt host failure, inspect scratch for leftover sensitive files
 before bringing the worker back online.
 
+### Transfer authenticated drill status
+
+The recovery job writes `offsite-drill.json` in its status directory.
+A separate signer publishes a signed report on each poll, including failed
+and running attempts. The publisher receives only the signed file. The
+transfer job never needs the age identity, decrypted tree or repository
+signing keys. Provision the replica receipts used for recovery independently.
+This return channel is for drill reports only.
+
+#### Prepare a dedicated signing key
+
+On the recovery host, choose a new key directory under protected storage.
+Use separate paths for each publisher and replica target. The following
+command creates the directory (0700) and its private key (0600) once.
+
+```sh
+keys=/secure/status-keys/profile
+.venv/bin/python backup_status.py keygen "$keys"
+```
+
+Copy the 64-character `public_key` value to the publisher's trusted
+configuration as `STATUS_KEY`. Verify the value independently with the
+recovery host operator. Never learn this pin from the delivery endpoint.
+Keep `status-signing.pem` on the recovery host, outside any served path,
+backup source, receipt directory or scratch space.
+
+#### Publish the report
+
+Use the status directory from the drill setup. Prepare a separate private
+outbox (0700) and permit only the signing worker to write to it.
+
+```sh
+status=/secure/drill-results/profile
+outbox=/secure/status-outbox/profile
+.venv/bin/python backup_status.py publish --status-dir "$status" \
+    --key-dir "$keys" --outbox "$outbox" --every-minutes 15
+```
+
+The worker writes `offsite-drill.signed.json` atomically. Expose only that
+file through an access-controlled HTTPS endpoint or a read-only mount.
+Use a private relay if the recovery host does not accept inbound requests.
+The signed file contains operational metadata in clear text, including the
+publisher fingerprint, target ID, timestamps and the last tested replica.
+Keep it off public mirrors. Preserve the exact bytes and disable caching.
+No server or system service is installed by these commands.
+
+#### Receive on the publisher
+
+Prepare a private destination directory (0700) separate from the source
+and the scheduler's trusted records. Use the independently pinned public
+key. Set `STATUS_URL` to the full HTTPS URL for this one file.
+
+```sh
+records=/secure/receipts/profile
+received=/secure/received/profile
+.venv/bin/python backup_status.py receive --records "$records" \
+    --destination "$received" --public-key "$STATUS_KEY" \
+    --url "$STATUS_URL" --every-minutes 5
+```
+
+The receiver uses system CA trust by default. Add `--ca-file FILE` for a
+private CA. HTTP, redirects, embedded credentials, URL queries and fragments
+are rejected. For mounted delivery replace `--url "$STATUS_URL"` with
+`--inbox /mnt/status/profile`. Use a private mounted directory and file
+owned by the receiving account. Omit `--every-minutes` on either worker
+to run one pass under a timer. Monitor both commands' JSON output and exit
+status. A one-shot error returns 1 and a polling worker retries.
+
+The receiver validates the signature, publisher, target and last-success
+receipt. It rejects future or stale delivery timestamps, earlier attempts
+and conflicting completed results. An identical delivery returns
+`unchanged` without updating the stored timestamp. The default maximum
+delivery age is 60 minutes. Adjust `--max-age-minutes` for the actual
+schedule and keep both hosts' UTC clocks synchronized.
+
+Protect the accepted file and the signer's previous output across restarts.
+They record the newest accepted state. A failed transfer leaves the prior
+accepted report in place. Check worker failures immediately even if that
+report is still fresh. For planned key rotation, pause both jobs, retain
+the old files, generate a new key in a fresh directory and provision the
+new pin separately. Use fresh outbox and destination directories. Compare
+the first new report with the previous attempt and recovery floors before
+switching monitoring. Never discard a pin or a previous result to silence
+an error.
+
 ### Monitor off-site drill health
 
-The job writes `offsite-drill.json` in the status directory and prints JSON
-for each pass. Export only the status file through an authenticated channel
-to an owner-only directory on the monitoring host. Replace it atomically,
-including on failed attempts. Keep the return path separate from credentials,
-receipts and scratch. Transport and authentication are operator-managed.
-The monitor trusts this file as a report from the recovery host.
-
-On the publisher, point the normal health check and monitored worker at
-the received file. Keep these options on every monitored pass.
+Use the same pinned key and received file on every monitored pass.
+The local monitor verifies the signature again and compares the result
+with the trusted replica receipt.
 
 ```sh
 base=build/reference/profile
 records=/secure/receipts/profile
-report=/secure/received/profile/offsite-drill.json
+report=/secure/received/profile/offsite-drill.signed.json
 .venv/bin/python release.py --base "$base" health --backup-records "$records" \
-    --offsite-drill-status "$report" --max-offsite-drill-age-hours 174
-.venv/bin/python release.py --base "$base" renew-due --monitor --every-minutes 60 \
-    --backup-records "$records" --offsite-drill-status "$report"
+    --offsite-drill-status "$report" --offsite-drill-key "$STATUS_KEY" \
+    --max-status-age-minutes 60 --max-offsite-drill-age-hours 174
+.venv/bin/python release.py --base "$base" renew-due --monitor --every-minutes 15 \
+    --backup-records "$records" --offsite-drill-status "$report" \
+    --offsite-drill-key "$STATUS_KEY"
 ```
+
+Check delivery jobs and the pinned key on `offsite-status-missing`,
+`offsite-status-invalid` or `offsite-status-stale`. A fresh delivery
+updates `offsite_status_age_seconds` independently of the last restore.
+With a key configured, unsigned input is rejected. Existing deployments
+that already authenticate delivery externally can continue using their
+trusted plain `offsite-drill.json` with `--offsite-drill-status` alone.
 
 The default deadline of 174 hours allows six hours beyond a weekly drill.
 Adjust it for the chosen cadence and transfer delays. The monitor compares

@@ -634,11 +634,20 @@ trusted receipts and a protected age identity. It decrypts and checks the
 latest transferred snapshot in private scratch space, then removes the
 test tree. The default cadence is weekly. No job or transport is installed.
 
-Give the publisher only a trusted copy of `offsite-drill.json`. Use
-`--offsite-drill-status FILE` alongside `--backup-records DIR` on both
-`health` and `renew-due --monitor`. The default maximum successful drill
-age is 174 hours. The report and alert transitions distinguish off-site
-restore failures from local drills and ciphertext checks.
+### Authenticate recovery host status
+
+Use [signed status transfer](docs/disaster-recovery.md#transfer-authenticated-drill-status)
+to publish only the recovery host's drill report. A dedicated Ed25519 key
+signs the report and its delivery timestamp. The publisher polls a private
+HTTPS endpoint or a mounted exchange and checks the signature against a
+separately provisioned public key before accepting the file.
+
+Pass `--offsite-drill-status FILE`, `--offsite-drill-key HEX` and
+`--backup-records DIR` to both `health` and `renew-due --monitor`. They
+recheck the signed local report without network access. The default
+delivery deadline is 60 minutes. The last successful restore has its own
+174-hour deadline. A newly signed copy of an old result cannot reset the
+drill age.
 
 ### Development certificates
 
