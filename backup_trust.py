@@ -73,6 +73,20 @@ def distribution_current(policy):
     return timedelta(0) <= age < MAX_POLICY_AGE
 
 
+def recovery_keys(policy):
+    """Include withdrawn pins so a later policy cannot reuse them in another role."""
+    retired, revoked = policy.get("recovery_retired", []), policy.get("recovery_revoked", [])
+    require(isinstance(retired, list) and isinstance(revoked, list), "invalid recovery history")
+    pins = retired + revoked
+    if "recovery_key" in policy:
+        pins.append(policy["recovery_key"])
+        require("recovery_pending" not in policy, "conflicting recovery state")
+    elif pins or "recovery_pending" in policy:
+        require(policy.get("recovery_pending") in revoked, "missing recovery revocation")
+    require(all(is_key(k) for k in pins) and len(set(pins)) == len(pins), "invalid recovery history")
+    return set(pins)
+
+
 def load(directory, channel, endpoint=None):
     require(private_path(directory, directory=True), "missing private transfer trust directory")
     policy = records.read(directory / POLICY)
@@ -97,10 +111,8 @@ def load(directory, channel, endpoint=None):
                 and len(set(history)) == len(history) and feed["authority"] not in history
                 and not keys.intersection(history) and type(feed.get("blocked", False)) is bool
                 and (not history or is_key(feed.get("handoff"))), "invalid authority history")
-        if "recovery_key" in policy:
-            recovery = policy["recovery_key"]
-            require(is_key(recovery) and recovery not in keys and recovery not in history
-                    and recovery != feed["authority"], "invalid recovery key")
+        require(recovery_keys(policy).isdisjoint(keys.union(history, [feed["authority"]])),
+                "invalid recovery key")
     checkpoint = policy.get("checkpoint")
     if checkpoint is not None:
         require(isinstance(checkpoint, dict) and is_key(checkpoint.get("digest"))

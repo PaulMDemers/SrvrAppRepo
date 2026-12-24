@@ -6,12 +6,13 @@ from pathlib import Path
 import sys
 
 import backup_distribution as feed
+import backup_recovery
 import backup_state as records
 import backup_transfer as transfer
 import backup_trust as trust
 from backup_transfer import require
 
-KEY = "transfer-recovery.pem"
+KEY = backup_recovery.KEY
 
 
 def configure(directory, channel, authority, *, recovery=None):
@@ -28,6 +29,7 @@ def configure(directory, channel, authority, *, recovery=None):
             require(trust.is_key(recovery) and recovery != authority and recovery not in current.get("former", [])
                     and recovery not in trust.key_history(policy), "use a separate offline recovery key")
             require("recovery_key" not in policy, "recovery key already pinned")
+            require(not trust.recovery_keys(policy), "replace the revoked recovery key with backup_recovery.py")
             policy["recovery_key"] = recovery
             status = "pinned"
         policy["revision"] += 1
@@ -44,7 +46,8 @@ def check_source(packet, channel, authority, stream, digest, now, *, recovering)
     return issued
 
 
-def approve(directory, channel, key_dir, authority, successor, stream, digest, output, *, recover_through=None):
+def approve(directory, channel, key_dir, authority, successor, stream, digest, output, *, recover_through=None,
+            recovery_changes=()):
     """Sign a specific public handoff using a verified policy snapshot on the offline host."""
     transfer.separate(directory, key_dir, output)
     key = transfer.signing_key(key_dir, KEY)
@@ -56,7 +59,7 @@ def approve(directory, channel, key_dir, authority, successor, stream, digest, o
         check_source(packet, channel, authority, stream, digest, now, recovering=recovering)
         prior = packet.get("handoff", {})
         former = prior.get("former", [])
-        require(not prior or prior["recovery_key"] == recovery, "wrong offline recovery key")
+        backup_recovery.check_history(recovery_changes, channel, packet, recovery, successor, now)
         require(trust.is_key(successor) and not trust.key_history(packet).intersection((successor, recovery)),
                 "use separate authority and transfer keys")
         last = recover_through if recovering else packet["revision"]
@@ -72,7 +75,7 @@ def approve(directory, channel, key_dir, authority, successor, stream, digest, o
         return dict(status="approved", **payload)
 
 
-def install(directory, channel, key_dir, recovery, approval_file):
+def install(directory, channel, key_dir, recovery, approval_file, *, recovery_changes=()):
     """Replace exactly the approved source with a policy signed by the successor."""
     transfer.separate(directory, key_dir, approval_file)
     key = transfer.signing_key(key_dir, feed.KEY)
@@ -89,8 +92,8 @@ def install(directory, channel, key_dir, recovery, approval_file):
         issued = check_source(source, channel, old, approval["stream"], approval["checkpoint"], now,
                               recovering=recovering)
         prior = source.get("handoff", {})
+        backup_recovery.check_history(recovery_changes, channel, source, recovery, successor, now)
         require(approval["former"] == prior.get("former", []) + [old]
-                and (not prior or prior["recovery_key"] == recovery)
                 and (recovering or approval["last_recovery"] == prior.get("last_recovery", 0))
                 and issued <= approved and now > issued and approval["revision"] > source["revision"]
                 and (recovering or approval["revision"] == source["revision"] + 1),
@@ -120,6 +123,8 @@ def main():
             cmd.add_argument("--key-dir", type=Path, required=True,
                              help="offline recovery key" if action == "approve" else "successor authority key")
             cmd.add_argument("--approval", type=Path, required=True, help="separate private approval file")
+            cmd.add_argument("--recovery-change", type=Path, action="append", default=[],
+                             help="recovery changes since the last authority handoff, oldest first")
         if action == "approve":
             cmd.add_argument("--next-key", required=True)
             cmd.add_argument("--stream", required=True)
@@ -131,9 +136,11 @@ def main():
     channel = trust.CHANNELS[args.channel]
     if args.action == "approve":
         return approve(args.directory, channel, args.key_dir, args.authority_key, args.next_key,
-                       args.stream, args.digest, args.approval, recover_through=args.recover_through)
+                       args.stream, args.digest, args.approval, recover_through=args.recover_through,
+                       recovery_changes=args.recovery_change)
     if args.action == "install":
-        return install(args.directory, channel, args.key_dir, args.recovery_key, args.approval)
+        return install(args.directory, channel, args.key_dir, args.recovery_key, args.approval,
+                       recovery_changes=args.recovery_change)
     return configure(args.directory, channel, args.authority_key, recovery=getattr(args, "recovery_key", None))
 
 

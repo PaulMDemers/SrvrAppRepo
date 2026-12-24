@@ -684,6 +684,12 @@ the transfer keys in service. Emergency recovery invalidates the previous
 transfer keys and allows a clean authority to resume from an independently
 verified policy copy without the old private key.
 
+[Rotate or revoke an offline recovery key](docs/disaster-recovery.md#rotate-or-revoke-an-offline-recovery-key)
+on each enrolled host. Planned changes require both offline keys to sign.
+If a key is lost or compromised, revoke its pin locally and verify the
+replacement through an independent channel. Keep the signed change records
+for the next online authority handoff.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a
