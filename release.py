@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 
+import backup_state
 import mirror_check
 import release_monitor as monitor
 import release_storage as storage
@@ -529,7 +530,8 @@ def health_channels(base, store, publisher, report, now, required, warn_hours, r
 
 
 def health_report(base, store, *, required=(), warn_hours=8, root_warn_days=30, full=False,
-                  max_worker_age=None, results=None, started=None):
+                  max_worker_age=None, results=None, started=None, backup_records=None,
+                  max_backup_hours=30, max_drill_hours=30):
     """Inspect the local store without publishing. Only a monitored worker records a heartbeat."""
     base, store = base.resolve(), store.resolve()
     alerts = []
@@ -562,6 +564,11 @@ def health_report(base, store, *, required=(), warn_hours=8, root_warn_days=30, 
                     monitor.heartbeat(store, now, max_worker_age, report)
                 except RELEASE_ERRORS:
                     alerts.append(monitor.alert("worker-record-invalid", "worker"))
+            if backup_records is not None:
+                try:
+                    backup_state.health(backup_records, now, report, max_backup_hours, max_drill_hours)
+                except RELEASE_ERRORS:
+                    alerts.append(monitor.alert("backup-record-invalid", "backup"))
             report["status"] = monitor.status(alerts)
             if results is not None:
                 if started is not None:
@@ -605,7 +612,9 @@ def renewal_worker(args, store, policy):
         if args.monitor:
             health = health_report(args.base, store, required=args.require_channel or (),
                                    warn_hours=args.warn_hours or 8, root_warn_days=args.root_warn_days or 30,
-                                   results=results, started=started)
+                                   results=results, started=started, backup_records=args.backup_records,
+                                   max_backup_hours=args.max_backup_age_hours or 30,
+                                   max_drill_hours=args.max_drill_age_hours or 30)
             results["monitor"] = health
             if "storage" in health:
                 results["storage"] = health["storage"]
@@ -658,6 +667,9 @@ def main():
     due.add_argument("--report-storage", action="store_true", help="include storage usage even without a saved policy")
     due.add_argument("--monitor", action="store_true", help="record operational events and emit alert transitions")
     for command in (health, due):
+        command.add_argument("--backup-records", type=Path, help="check the separate scheduled backup records")
+        command.add_argument("--max-backup-age-hours", type=int, help="maximum age of a verified backup (default 30)")
+        command.add_argument("--max-drill-age-hours", type=int, help="maximum age of a successful restore drill (default 30)")
         command.add_argument("--require-channel", action="append", choices=CHANNELS,
                              help="treat an absent channel as an error, repeatable")
         command.add_argument("--warn-hours", type=int, help="warn before active metadata expires (default 8)")
@@ -675,6 +687,9 @@ def main():
     args = parser.parse_args()
     store = args.store or args.base / "releases"
     if args.action in ("health", "renew-due"):
+        for limit in (args.max_backup_age_hours, args.max_drill_age_hours):
+            if limit is not None and (args.backup_records is None or not 1 <= limit <= 87600):
+                parser.error("backup age limits require --backup-records and 1..87600 hours")
         if args.warn_hours is not None and not 1 <= args.warn_hours <= 8760:
             parser.error("use --warn-hours 1..8760")
         if args.root_warn_days is not None and not 1 <= args.root_warn_days <= 3650:
@@ -684,10 +699,12 @@ def main():
                 parser.error("use --warn-hours for health and --max-worker-age-minutes 1..525600")
             result = health_report(args.base, store, full=args.full, required=args.require_channel or (),
                                    warn_hours=args.warn_hours or 8, root_warn_days=args.root_warn_days or 30,
-                                   max_worker_age=args.max_worker_age_minutes)
+                                   max_worker_age=args.max_worker_age_minutes, backup_records=args.backup_records,
+                                   max_backup_hours=args.max_backup_age_hours or 30,
+                                   max_drill_hours=args.max_drill_age_hours or 30)
             print(json.dumps(result, sort_keys=True))
             return int(result["status"] == "error")
-        if not args.monitor and (args.require_channel or args.warn_hours or args.root_warn_days):
+        if not args.monitor and (args.require_channel or args.warn_hours or args.root_warn_days or args.backup_records):
             parser.error("health options on renew-due require --monitor")
     if args.action in ("storage", "storage-config"):
         if args.min_hours:

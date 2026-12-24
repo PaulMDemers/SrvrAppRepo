@@ -123,6 +123,97 @@ a new publication to verify generation continuity. Run it locally with
 `.venv/bin/python -m unittest -v tests.test_backup`. Never run a test
 publication using a real publisher's restored keys.
 
+## Schedule capture and retention
+
+Use a separate job for each publisher. Prepare three existing, owner-only
+directories (mode 0700) on protected storage. Keep them outside the publisher
+and its stores, separate from each other and outside the checkout. Confirm
+that the intended filesystems are mounted. The backup destination receives
+private keys. Scratch space must hold a complete restored publisher. The
+receipt directory is a separate source of trust. Protect it independently
+and keep an additional copy of receipts and deployment records off-host.
+
+Run a single scheduling pass with
+
+```sh
+base=build/reference/profile
+copies=/secure/backups/profile
+records=/secure/receipts/profile
+scratch=/secure/drills/profile
+.venv/bin/python backup_schedule.py "$base" "$copies" \
+    --records "$records" --scratch "$scratch" --interval-hours 24
+```
+
+The first pass creates a backup. Subsequent invocations use the saved
+capture time. Run this command hourly from a scheduler, or add
+`--every-minutes 60` to keep it in the foreground. Repeat the same
+`--store NAME=PATH` arguments used for manual capture. Only one job can
+hold the receipt directory lock. Keep the same destination for a series.
+The job blocks publisher writes during copying and releases that lock
+before verification and the isolated restore drill. Allow for this copying
+time when choosing a renewal window. Pause scheduling for manual repairs,
+root exchanges and cutover.
+
+Each pass prints one JSON object with status `completed`, `not-due` or
+`error`. One-shot errors exit 1. Monitor the command's own output for
+startup and record-writing errors. The foreground process retries on its
+next poll. When a drill fails, the most recent successful drill time is
+preserved and retention stops. Before the next capture is due, a retry
+drills the saved snapshot again. Incomplete and undrilled copies need
+operator review and never count toward the protected success count.
+Reserve the timestamped `snapshot-…Z` names for this job. If copying
+finishes before a crash or a receipt write fails, a snapshot newer than
+the recorded state blocks further captures. Pause the job and move that
+copy to protected quarantine for independent verification. Restore any
+missing trusted records before resuming.
+
+### Retire old backups
+
+Every successful drill previews candidates. The default policy protects
+the newest seven successfully drilled copies and every copy under 72 hours
+old. Review the returned IDs before enabling deletion. For example, to
+keep at least 14 successes and at least seven days of history, use
+
+```sh
+.venv/bin/python backup_schedule.py "$base" "$copies" \
+    --records "$records" --scratch "$scratch" --every-minutes 60 \
+    --interval-hours 24 --keep 14 --min-age-hours 168 --prune
+```
+
+Only `--prune` authorizes deletion. It runs after a successful drill,
+including on the first pass if a capture is due. Use repeated
+`--pin SNAPSHOT_ID` arguments on every invocation to retain additional
+drilled copies. At least one drilled copy must be kept. The job checks
+the replacement's publisher history, store coverage and channel generations
+against each candidate. It rehashes all candidates against the protected
+receipts before moving any. An unrelated directory or a manual backup
+without a scheduler receipt is outside this policy.
+
+Retirement removes the old copy and its corresponding local receipt.
+An interrupted removal can leave a `.retiring-snapshot-*` directory or
+a receipt without its backup. Further retirement stops for review. Preserve
+the latest good copies, inspect the independent records and resolve the
+interruption before retrying. Never lower the policy or discard a receipt
+to silence a failed verification.
+
+### Check backup and drill health
+
+The receipt directory contains `backup-status.json` and per-snapshot JSON
+receipts. Snapshot IDs identify directories below the destination. For
+manual recovery, set `saved="$copies/$ID"`, read `EXPECTED` from the
+trusted receipt's `sha256` field and obtain current generation floors
+independently. Inspect expiry separately before serving.
+
+Use [health monitoring](../README.md#schedule-backups-and-monitor-restore-drills)
+with `--backup-records "$records"`. Set age limits above the capture
+interval plus polling, copying and drill time. Missing, stale or future
+timestamps, invalid records and failed jobs produce errors. On
+`restore-drill-failed`, check free space, scratch permissions and the job
+output. Retain the previous successful backup. Correct the problem and
+retry the scheduler. Confirm that the latest capture and drill IDs match
+and the alert clears. A healthy receipt alone cannot detect later damage
+or loss of the destination volume.
+
 ## Restore and cut over
 
 1. Stop publishing and isolate the original writer, including every

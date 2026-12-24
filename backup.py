@@ -222,7 +222,7 @@ def new_destination(source, destination, extra=()):
         raise
 
 
-def create(source, destination, *, extra=()):
+def create(source, destination, *, extra=(), minimum_generation=1):
     source = source.resolve()
     state = source / "private"
     require(not state.is_symlink() and not (state / "publish.lock").is_symlink(), "linked publisher state")
@@ -231,7 +231,7 @@ def create(source, destination, *, extra=()):
         with (state / "publish.lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             captured = inventory(source, candidate, extra=extra, capture=True)
-        return verify_tree(candidate, captured["sha256"], 1, False)
+        return verify_tree(candidate, captured["sha256"], minimum_generation, False)
 
 
 def recover(backup, expected, *, destination=None, scratch=None, minimum_generation=1, require_fresh=False,
