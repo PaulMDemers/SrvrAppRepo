@@ -690,6 +690,12 @@ If a key is lost or compromised, revoke its pin locally and verify the
 replacement through an independent channel. Keep the signed change records
 for the next online authority handoff.
 
+To [distribute recovery changes across hosts](docs/disaster-recovery.md#distribute-recovery-key-changes-across-hosts),
+pin a separate offline approver on each endpoint. A polling worker can
+then verify and apply planned changes and revocations over HTTPS or a
+private mount. Emergency replacement still requires local confirmation
+of the new public pin after revocation.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a

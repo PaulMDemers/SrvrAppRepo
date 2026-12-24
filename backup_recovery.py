@@ -35,8 +35,11 @@ def check_request(request, channel, stream, authority, now, *, fresh=True):
 
 
 def read_change(path, channel, stream, authority, now, *, fresh=True):
-    change = records.read(path)
-    require(change, "missing recovery change")
+    return verify_change(records.read(path), channel, stream, authority, now, fresh=fresh)
+
+
+def verify_change(change, channel, stream, authority, now, *, fresh=True):
+    require(isinstance(change, dict) and change, "missing recovery change")
     request = change.get("request", change)
     check_request(request, channel, stream, authority, now, fresh=fresh)
     if request["mode"] == "rotate":
@@ -103,6 +106,24 @@ def revoke(policy, pin):
     policy.setdefault("recovery_revoked", []).append(pin)
 
 
+def apply_change(policy, signed, pin, *, reserved):
+    """Apply a verified request after independent selection of the successor."""
+    require(pin == signed["successor"], "replacement does not match independent pin")
+    require(pin not in trust.recovery_keys(policy) and pin not in reserved,
+            "cannot reuse a recovery, authority or transfer key")
+    previous = signed["previous"]
+    if signed["mode"] == "rotate":
+        require(policy.get("recovery_key") == previous, "wrong current recovery key")
+        policy.setdefault("recovery_retired", []).append(previous)
+        status = "rotated"
+    else:
+        require(policy.get("recovery_pending") == previous, "revoke the old recovery key first")
+        del policy["recovery_pending"]
+        status = "replaced"
+    policy["recovery_key"] = pin
+    return status
+
+
 def update(directory, channel, authority, pin, *, change=None):
     """Only a local operator can revoke or select a replacement recovery key."""
     endpoint = Path(trust.load(directory, channel)["endpoint"])
@@ -115,19 +136,7 @@ def update(directory, channel, authority, pin, *, change=None):
             status = "revoked"
         else:
             signed = read_change(change, channel, feed["stream"], authority, utcnow())
-            require(pin == signed["successor"], "replacement does not match independent pin")
-            require(pin not in trust.recovery_keys(policy) and pin not in trust.key_history(policy)
-                    and pin not in feed.get("former", []), "cannot reuse a recovery, authority or transfer key")
-            previous = signed["previous"]
-            if signed["mode"] == "rotate":
-                require(policy.get("recovery_key") == previous, "wrong current recovery key")
-                policy.setdefault("recovery_retired", []).append(previous)
-                status = "rotated"
-            else:
-                require(policy.get("recovery_pending") == previous, "revoke the old recovery key first")
-                del policy["recovery_pending"]
-                status = "replaced"
-            policy["recovery_key"] = pin
+            status = apply_change(policy, signed, pin, reserved=trust.key_history(policy).union(feed.get("former", [])))
         policy["revision"] += 1
         records.save(directory / trust.POLICY, policy)
         return dict(status=status, channel=channel.name, stream=feed["stream"], revision=policy["revision"],

@@ -17,7 +17,7 @@ import backup_trust as trust
 from tests.test_backup_authority import AuthorityFixture
 
 
-class RecoveryKeyTest(AuthorityFixture):
+class RecoveryFixture(AuthorityFixture):
     def start(self, module):
         self.prepare(module)
         root = self.outbox.parent
@@ -48,6 +48,8 @@ class RecoveryKeyTest(AuthorityFixture):
         self.successor = transfer.keygen(self.next, feed.KEY)["public_key"]
         self.approval = self.next.with_suffix(".approval")
 
+
+class RecoveryKeyTest(RecoveryFixture):
     def test_planned_rotation_between_two_online_handoffs(self):
         for module in (receipts, status):
             with self.subTest(channel=module.CHANNEL.name):

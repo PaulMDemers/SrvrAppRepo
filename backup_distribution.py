@@ -138,6 +138,8 @@ def check_successor(policy, previous, packet, channel, now):
         require(not previous.get("blocked"), "authority blocked pending recovery")
         require(approval is not None or "handoff" not in previous, "missing authority handoff")
         return previous["authority"], False
+    changes = policy.get("recovery_feed")
+    require(not changes or changes["applied"] == changes["seen"], "unresolved recovery key changes")
     check_approval(approval, channel, policy.get("recovery_key"), now)
     # The offline signer authenticates the entire lineage. An offline endpoint
     # must still invalidate old pins if it skipped recovery and a later rotation.
