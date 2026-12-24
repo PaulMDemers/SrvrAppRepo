@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import ssl
 import json
+import os
 import subprocess
 from pathlib import Path
 import sys
@@ -22,6 +23,7 @@ from cryptography.hazmat.primitives import serialization
 
 import mirror_check
 import repo
+import publisher_feed as feeds
 
 
 def source(url):
@@ -83,12 +85,13 @@ def install(url, root, key, store, ids, ca=None):
     bootstrap = root.read_bytes()
     if not 0 < len(bootstrap) <= 4096:
         raise ValueError("invalid system bootstrap root")
-    if key.stat().st_size > 65536:
+    if key.stat().st_size > repo.FEED_LIMIT:
         raise ValueError("oversized system publisher pin")
     publisher = owner = key.read_bytes()
+    feed = repo.Feed(publisher, "system", verify=feeds.verify) if publisher.startswith(repo.FEED) else None
     history = ""
-    if publisher.startswith(repo.PREFIX):
-        pin = repo.Policy(publisher, "system")
+    if feed or publisher.startswith(repo.PREFIX):
+        pin = feed.policy if feed else repo.Policy(publisher, "system")
         history = pin.data.decode("ascii")
         owner = repo.Ed25519PublicKey.from_public_bytes(bytes.fromhex(pin.owner)).public_bytes(
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
@@ -96,25 +99,57 @@ def install(url, root, key, store, ids, ca=None):
               "publisher": hashlib.sha256(owner).hexdigest()}
     with (cache / "lock").open("a") as lock, tempfile.TemporaryDirectory(dir=cache) as temp:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        key = Path(temp) / "publisher.pub"
-        key.write_bytes(publisher)
         active = cache / "verified"
         metadata = active
+        previous = ""
         if active.exists() or active.is_symlink():
             if active.is_symlink():
                 raise ValueError("linked system metadata cache")
             saved = json.loads((active / "source.json").read_bytes())
             previous = saved.pop("publisher_policy", "")
-            if saved != policy or not history.startswith(previous):
+            prior = saved.pop("publisher_feed", None)
+            if saved != policy or (prior is not None and not feed):
                 raise ValueError("system repository source differs from the pinned source")
-            if previous != history:
-                repo.replace(active / "source.json", json.dumps(dict(policy, publisher_policy=history)).encode())
+            if prior is not None:
+                old = repo.Feed(prior.encode("ascii"), "system", pin.owner, feeds.verify)
+                if old.policy.data.decode() != previous:
+                    raise ValueError("inconsistent cached publisher feed")
+                if old.sequence >= feed.sequence:
+                    feed = old.follows(feed)
+                else:
+                    # A newer, explicitly supplied pin may recover the authority.
+                    feed.follows(old, repin=True).fresh()
         else:
-            if history:
-                policy["publisher_policy"] = history
             metadata = Path(temp) / "initial"
             metadata.mkdir()
-            (metadata / "source.json").write_text(json.dumps(policy))
+        if feed:
+            if feed.origin != origin:
+                raise ValueError("publisher feed origin mismatch")
+            data = fetcher.download_bytes(origin + "/" + feeds.NAME, repo.FEED_LIMIT)
+            feed = repo.Feed(data, "system", pin.owner, feeds.verify).follows(feed).fresh()
+            publisher = feed.data
+            history = feed.policy.data.decode()
+            policy["publisher_feed"] = publisher.decode()
+        if not history.startswith(previous):
+            raise ValueError("system repository source differs from the pinned source")
+        if history:
+            policy["publisher_policy"] = history
+        # Serialize the trust decision with offline image assembly. Release
+        # the store before the installer acquires it in its own process.
+        fd = os.open(store, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            if metadata != active or history != previous or feed:
+                repo.replace(metadata / "source.json", json.dumps(policy).encode())
+            # An emergency decision survives later metadata failures.
+            if feed and metadata != active:
+                repo.durable.move(metadata, active)
+        finally:
+            os.close(fd)
+        if feed:
+            metadata = active
+        key = Path(temp) / "publisher.pub"
+        key.write_bytes(publisher)
         client = Updater(str(metadata), origin + "/metadata/", target_base_url=origin + "/",
                          bootstrap=bootstrap, fetcher=fetcher)
         client.refresh()

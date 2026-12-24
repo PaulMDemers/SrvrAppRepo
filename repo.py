@@ -36,7 +36,7 @@ OS = Path(os.environ.get("SRVROS", HERE.parent / "SrvrOS")).resolve()
 
 
 sys.path.insert(0, str(OS / "tools"))
-from srvpkg_policy import Policy, PREFIX
+from srvpkg_policy import Policy, PREFIX, Feed, FEED, FEED_LIMIT
 sys.path.pop(0)
 
 
@@ -44,6 +44,12 @@ def publisher_policy(state, scope):
     if not (state / "catalog.json").exists():
         return None
     catalog = read_catalog(state)
+    if "publisher_feed" in catalog:
+        import publisher_feed
+        pin = publisher_feed.current(state, catalog)
+        if scope != catalog.get("scope", "profile"):
+            raise ValueError("publisher feed scope mismatch")
+        return pin.policy
     if "publisher_policy" not in catalog:
         return None
     value = catalog["publisher_policy"]
@@ -51,6 +57,16 @@ def publisher_policy(state, scope):
         raise ValueError("malformed publisher policy")
     owner = read_public_key(state / "publisher.pub").public_bytes_raw().hex()
     return Policy(value.encode("ascii"), scope, owner)
+
+
+def check_feed(state, catalog):
+    if "publisher_feed" in catalog:
+        import publisher_feed
+        feed = publisher_feed.current(state, catalog).fresh()
+        if not publisher_feed.check_public(state.parent, feed):
+            raise ValueError("publisher feed publication pending, run repo.py recover")
+    elif (state.parent / "public/publisher.feed").exists():
+        raise ValueError("publisher feed missing from catalog")
 
 
 def signing_key(state):
@@ -71,6 +87,12 @@ def recover(base):
             with (state / "publish.lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 results[name] = durable.recover(state, public, state / record, replace)
+                if name == "packages":
+                    import publisher_feed
+                    feed = publisher_feed.current(state, read_catalog(state))
+                    if feed:
+                        publisher_feed.expose(base, feed)
+                        results["publisher_feed"] = feed.sequence
     return results
 
 
@@ -288,7 +310,9 @@ def read_public_key(path):
 def extras_init(base, publisher):
     """Provision a separate signer with the package publisher's public key."""
     trusted = publisher.read_bytes()
-    if trusted.startswith(PREFIX):
+    if trusted.startswith(FEED):
+        Feed(trusted, "profile").fresh()
+    elif trusted.startswith(PREFIX):
         Policy(trusted, "profile")
     else:
         read_public_key(publisher)
@@ -415,6 +439,10 @@ def system_config(base, origin, channel=None):
         catalog = read_catalog(state)
         if catalog.get("scope") != "system" or not catalog["version"]:
             raise ValueError("publish a system mirror before creating the system policy")
+        if "publisher_feed" in catalog:
+            import publisher_feed
+            if publisher_feed.current(state, catalog).origin != origin:
+                raise ValueError("system publisher feed origin mismatch")
         generation = catalog["version"]
         if channel is None:
             check(base)
@@ -552,6 +580,7 @@ def check(base, export_tree=None):
     with (state / "publish.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH)
         catalog = read_catalog(state)
+        check_feed(state, catalog)
         current = catalog.get("root_version", 1)
         documents = mirror_check.read_metadata(public / "metadata", current, "delegated" in catalog)
         for v in range(1, current + 1):
@@ -597,6 +626,7 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
         if not dry_run:
             durable.recover(state, public, state / "catalog.json", replace)
         catalog = read_catalog(state)
+        check_feed(state, catalog)
         version = next_generation(catalog)
         catalog.pop("reserved_version", None)
         scope = catalog.get("scope", "profile")
@@ -839,7 +869,13 @@ def main():
             import release as channels
             channels.check_channel(base, args.channel)
             directory = base / "releases" / args.channel
-        handler = partial(SimpleHTTPRequestHandler, directory=str(directory))
+        class MirrorHandler(SimpleHTTPRequestHandler):
+            def translate_path(self, url):
+                if url == "/publisher.feed":
+                    return str(base / "public/publisher.feed")
+                return super().translate_path(url)
+
+        handler = partial(MirrorHandler, directory=str(directory))
         port = args.port if args.port is not None else (8443 if args.https else 8080)
         with ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
             scheme = "http"

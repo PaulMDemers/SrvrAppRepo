@@ -13,6 +13,32 @@ exported policy digest separately after each change. Supply
 require that exact policy. Historical inventory checks can include revoked
 packages. Run `repo.py check` and channel health checks before cutover.
 
+## Preserve publisher policy history
+
+For [signed feeds](publisher-recovery.md#enroll-a-signed-publisher-feed),
+keep the latest signed file and its SHA-256 independently. Use
+`--feed-sha256 DIGEST` on local verify, drill and restore, or on
+`backup_replica.py drill` and `restore`. These exact checks complement
+the generation floors. A trusted old receipt alone cannot establish that
+a more recent revocation exists. A drill can examine an expired feed.
+Use `--require-fresh` to require an unexpired feed and catalog.
+
+The scheduler checks publisher policy on every pass and captures a
+change even inside the normal interval. Schedule it frequently enough for
+the recovery window you need. Local and off-site receipts track policy
+prefix hashes and the signed sequence and digest. Retention and signed
+inventory transfer reject lost history or conflicting sequences. Restore
+from a signed inventory also checks the chosen policy against the latest
+receipt. An older retained snapshot can still be drilled in isolation.
+Older receipts may lack this evidence. Take a new verified backup after
+enrollment. Check the signed inventory fits the 1 MiB transfer limit
+when retaining many copies of large histories.
+
+Before cutover, compare the restored public feed and the independently
+saved checkpoint. Never resume signing from a stale sequence. Follow
+[authority recovery](publisher-recovery.md#restore-or-replace-the-feed-authority)
+if the signing key or latest trusted state must be replaced.
+
 ## Prepare a recovery record
 
 Use the [matched build and Python environment](../README.md#build-a-development-mirror).

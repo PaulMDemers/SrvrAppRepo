@@ -80,9 +80,81 @@ keys under your key custody procedures. Rotation leaves those files in
 place. Catalog roles, delegated signers, CA roots and backup transfer keys
 have separate lifecycles.
 
-## Deliver a trusted pin
+## Enroll a signed publisher feed
 
-**Deliver the public file and confirm its SHA-256 independently.** The file
+Use one canonical HTTPS origin per feed. Serve `/publisher.feed` from
+`$base/public/publisher.feed` alongside the selected channel. The built-in
+server handles this mapping. Static deployments must update this file
+separately from immutable generations and exports. Keep it available
+during a channel outage and disable stale caching. Test the mapping from
+the client before enrolling it.
+
+```sh
+base=build
+.venv/bin/python publisher.py --base "$base" feed-init https://apps.example
+.venv/bin/python release.py --base "$base" renew-due
+```
+
+Record the printed SHA-256, sequence, authority and a copy of the public
+file independently. Keep the private Ed25519 authority under
+`private/feed-KEY.pem` protected like the package signer. It is a
+separate online key on the same publisher. Anyone controlling it could
+authorize a replacement package signer. This mode assumes the publisher
+host is trusted.
+
+* For profiles, trust the original owner and provision the **signed** file
+  with `srvpkg publisher-policy /fat/repo/publisher.feed SHA256`. Verify
+  the initial digest out of band. Enable HTTPS catalog refresh for that
+  origin and enroll applications in automatic updates as appropriate.
+* For live systems, use the signed file as the trusted
+  `initramfs/etc/srvpkg-system.pub` alongside the matching HTTPS repository
+  configuration. Start with `srvpkg system update`. Enable system updates
+  only where unattended installation is authorized.
+* For image construction, use the signed pin with `system_install.py
+  --system-key`. Keep the same pin for image assembly. The builder checks
+  the newest accepted feed in `repository/verified/source.json` against it.
+  Online `audit.py --publisher` also checks the served
+  policy against the supplied signed pin.
+
+Run the existing renewal worker frequently. Each feed lasts 48 hours and
+is renewed when 24 hours or less remain. Use `publisher.py --base build
+feed-renew` for immediate renewal. Rotation and revocation issue a new
+signed feed before returning. Check `release.py health` for the sequence,
+digest, expiration and signing key problems. An interrupted public write
+can be completed with `repo.py recover`. A conflicting newer public file
+requires investigation before proceeding.
+
+The client refreshes policy before catalog metadata. A valid revocation
+survives a failed catalog download. A replay, fork, different authority,
+invalid signature or expired feed stops refresh. A stale pin blocks new
+installations until a successful refresh. Known bans persist while offline.
+Keep clocks accurate. A mirror can withhold an unseen change until the
+previous signed feed expires. Clients cannot learn new bans while offline.
+
+## Restore or replace the feed authority
+
+Pause signing and retain both the local state and the newest independently
+authenticated public checkpoint. Verify the package signer for the active
+key is available. Use the [backup procedure](disaster-recovery.md) first
+if the catalog or package signer is missing. A restored authority with its
+latest state intact can resume via `feed-renew`. If the authority key was
+lost or compromised, use a checkpoint whose contents you trust.
+
+```sh
+.venv/bin/python publisher.py --base build feed-recover /secure/latest.feed --sha256 "$digest"
+```
+
+Recovery requires the same owner, scope and existing origin, preserves
+the full policy prefix and advances the sequence under a new authority.
+An expired checkpoint can be used for this offline operation. Re-enroll
+clients with the new signed bytes and independently confirmed digest.
+Automatic refresh cannot authorize the authority change. Keep the previous
+private key out of service and make a new verified backup. A client that
+has accepted conflicting history needs separate investigation.
+
+## Deliver a manual pin
+
+**Deliver the public file and confirm its SHA-256 independently.** The manual export
 is an operator-provisioned trust anchor. It carries no signature of its own.
 A digest copied from the same untrusted mirror provides no authorization.
 Apply the pin before shipping new packages. Older clients and profiles
@@ -113,7 +185,12 @@ base=build
 .venv/bin/python release.py --base "$base" health --full
 ```
 
-Distribute the updated pin using the same independent check. The ban follows
+For a manual deployment, distribute the updated pin using the same
+independent check. Enrolled feeds already carry the decision. Check
+`srvpkg revoked` or `srvpkg system list` after refresh. The next opted-in
+automatic update check attempts a newer, verified replacement on the
+configured source. Holds, dependency constraints and scope still apply.
+A blocked update calls for operator repair or removal. The ban follows
 the exact ID, version and revision across repacks and later rotations. The
 publisher refuses to sign or renew that selection and health flags
 `package-revoked`. Publish a higher revision with matching dependencies,

@@ -15,6 +15,7 @@ import time
 import backup
 import backup_replica
 import backup_state as records
+import publisher_feed as feeds
 import release
 from release import require
 from release_monitor import private_path
@@ -36,6 +37,7 @@ def receipt(directory, name, publisher):
 
 def check_coverage(older, latest):
     """Never retire a recovery point in favor of one missing its published history."""
+    records.check_publisher_history(older, latest)
     require(older["bootstrap_root_sha256"] == latest["bootstrap_root_sha256"]
             and older["scope"] == latest["scope"], "different publisher trust history")
     require(older["reserved_generation"] <= latest["reserved_generation"]
@@ -170,7 +172,11 @@ def run(source, destination, directory, scratch, *, interval_hours=24, keep=7, m
                 require(age >= timedelta(0), "backup timestamp in the future")
                 item = receipt(directory, current["id"], publisher)
                 require(item["sha256"] == current["sha256"], "backup receipt changed")
-            due = not current or age >= timedelta(hours=interval_hours)
+                with (source / "private/publish.lock").open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_SH)
+                    trust = feeds.continuity(source)
+                records.check_publisher_history(item, dict(publisher_trust=trust))
+            due = not current or age >= timedelta(hours=interval_hours) or trust != item.get("publisher_trust")
             if due:
                 # A crash or full receipt volume after copying must not cause
                 # each poll to leave another untracked copy of the private keys.
@@ -182,7 +188,8 @@ def run(source, destination, directory, scratch, *, interval_hours=24, keep=7, m
                 path = destination / name
                 require(not (directory / (name + ".json")).exists(), "backup receipt already exists")
                 floor = current["reserved_generation"] if current else 1
-                result = backup.create(source, path, extra=extra, minimum_generation=floor)
+                result = backup.create(source, path, extra=extra, minimum_generation=floor,
+                                       previous=item if current else None)
                 require(result["publisher_sha256"] == publisher, "publisher identity changed during backup")
                 item = dict(result, schema=1, id=name, timestamp=now.isoformat())
                 records.save(directory / (name + ".json"), item)

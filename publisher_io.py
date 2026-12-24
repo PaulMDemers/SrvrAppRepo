@@ -38,7 +38,7 @@ def replace(path, data):
         fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".write-")
     try:
         with os.fdopen(fd, "wb") as stream:
-            if path.parent.name == "pool":
+            if path.parent.name == "pool" or path.name == "publisher.feed":
                 os.fchmod(stream.fileno(), 0o644)
             stream.write(data)
             stream.flush()

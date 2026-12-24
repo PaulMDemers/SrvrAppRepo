@@ -68,6 +68,34 @@ def replica_receipt(path):
     return validate_replica_receipt(read(path))
 
 
+def validate_publisher_trust(trust):
+    def sha(value):
+        return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+    if not (isinstance(trust, dict) and set(trust) == {"history", "sequence", "digest"}
+            and type(trust["sequence"]) is int and 0 <= trust["sequence"] <= 2147483647
+            and (sha(trust["digest"]) if trust["sequence"] else trust["digest"] is None)
+            and isinstance(trust["history"], list) and trust["history"]
+            and all(sha(v) for v in trust["history"])
+            and len(set(trust["history"])) == len(trust["history"])):
+        raise ValueError("invalid publisher trust history")
+
+
+def check_publisher_history(older, newer):
+    old, new = older.get("publisher_trust"), newer.get("publisher_trust")
+    if new is not None:
+        validate_publisher_trust(new)
+    if old is not None:
+        validate_publisher_trust(old)
+        if (not new or new["history"][:len(old["history"])] != old["history"]
+                or new["sequence"] < old["sequence"]
+                or old["sequence"] and new["sequence"] == old["sequence"] and new != old):
+            raise ValueError("publisher trust rollback or fork")
+    # Receipts from before signed distribution carried only the policy hash.
+    prior = older.get("publisher_policy_sha256")
+    if prior and prior not in (new["history"] if new else [newer.get("publisher_policy_sha256")]):
+        raise ValueError("missing prior publisher policy")
+
+
 def validate_replica_receipt(item):
     if (not isinstance(item, dict) or item.get("schema") != 1
             or item.get("verified") is not True or not SNAPSHOT.fullmatch(str(item.get("id")))
@@ -78,6 +106,11 @@ def validate_replica_receipt(item):
             or type(item.get("encrypted_bytes")) is not int or item["encrypted_bytes"] < 1
             or type(item.get("reserved_generation")) is not int or not 1 <= item["reserved_generation"] <= 2147483647):
         raise ValueError("invalid or unverified replica receipt")
+    coverage = item.get("coverage", {})
+    if not isinstance(coverage, dict):
+        raise ValueError("invalid replica history")
+    if "publisher_trust" in coverage:
+        validate_publisher_trust(coverage["publisher_trust"])
     return item
 
 

@@ -57,7 +57,7 @@ def verify(folder, directory, state, previous, now):
             require(all(saved[k] == v for k, v in replica.binding(local, config).items()),
                     "replica conflicts with local receipt")
             if "coverage" in saved:
-                require(saved["coverage"] == {k: local[k] for k in replica.COVERAGE},
+                require(saved["coverage"] == replica.coverage(local),
                         "replica history conflicts with local receipt")
         if name == state["backup"]["id"]:
             require(local and all(local[k] == state["backup"][k] for k in ("sha256", "timestamp", "reserved_generation")),

@@ -10,6 +10,8 @@ import unittest
 from unittest import mock
 
 import mirror_tls
+import publisher
+import publisher_feed as feeds
 import repo
 import system_install
 
@@ -58,6 +60,32 @@ class SystemTest(unittest.TestCase):
                 self.assertIn("example.system-hello", system_install.install(*args, ca=tls / "ca.pem"))
             finally:
                 server.shutdown()
+
+    def test_signed_system_image_refresh(self):
+        tls = self.base / "private/tls"
+        mirror_tls.initialize(tls)
+        handler = partial(Quiet, directory=str(self.base / "public"))
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        server.socket = mirror_tls.context(tls).wrap_socket(server.socket, server_side=True)
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        url = f"https://127.0.0.1:{server.server_port}"
+        bootstrap = feeds.manage(self.base, origin=url)
+        pin = self.base / "bootstrap"
+        pin.write_bytes(bootstrap.data)
+        args = (url, self.root, pin, self.store, ["example.system-hello"], tls / "ca.pem")
+        self.assertIn("1.0.0-1", system_install.install(*args))
+        publisher.change(self.base, "rotate")
+        publisher.change(self.base, "revoke", release=("example.system-hello", "1.0.0", 1))
+        repo.publish(self.base, [repo.hello(self.base, 2)])
+        self.assertIn("1.0.0-2", system_install.install(*args))
+        self.assertIn("1.0.0-2", repo.system_tool(self.store, pin, "list"))
+        with self.assertRaises(subprocess.CalledProcessError):
+            repo.system_tool(self.store, pin, "rollback")
+        (self.base / "public" / feeds.NAME).write_bytes(bootstrap.data)
+        with self.assertRaisesRegex(ValueError, "rollback"):
+            system_install.install(*args)
 
     def test_system_mirror_and_generation_recovery(self):
         repo.check(self.base)

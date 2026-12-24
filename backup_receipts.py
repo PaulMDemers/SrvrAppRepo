@@ -32,7 +32,7 @@ def utcnow():
 
 def validate_coverage(history):
     hashes = ("bootstrap_root_sha256", "root_sha256", "working_timestamp_sha256")
-    require(isinstance(history, dict) and set(history) == {*hashes, "scope", "generation", "root_version", "stores"}
+    require(isinstance(history, dict) and set(history) - {"publisher_trust"} == {*hashes, "scope", "generation", "root_version", "stores"}
             and all(HASH.fullmatch(history[k]) for k in hashes)
             and history["scope"] in ("profile", "system") and isinstance(history["stores"], dict)
             and all(type(history[k]) is int and history[k] > 0 for k in ("generation", "root_version")),
@@ -65,6 +65,7 @@ def validate_inventory(packet, now):
                 and item["reserved_generation"] <= current["reserved_generation"], "conflicting replica receipt")
         if "coverage" in item:
             validate_coverage(item["coverage"])
+            records.check_publisher_history(item["coverage"], current.get("coverage", {}))
     return current
 
 
@@ -129,6 +130,7 @@ def commit(directory, packet, public, now, *, incoming, source=None):
                 "receipt transfer replay")
         require(all(new[k] == old[k] for k in ("publisher_sha256", "target", "recipient")),
                 "receipt series changed")
+        records.check_publisher_history(old.get("coverage", {}), new.get("coverage", {}))
         require(new["id"] >= old["id"] and new["reserved_generation"] >= old["reserved_generation"],
                 "receipt history moved backwards")
         require(records.timestamp(packet["drilled_at"]) >= records.timestamp(previous["drilled_at"]),
