@@ -20,7 +20,7 @@ import mirror_tls
 from tests.test_backup_trust import TransferFixture
 
 
-class DistributionTest(TransferFixture):
+class DistributionFixture(TransferFixture):
     def setup_stream(self, module, *, follow=True):
         self.enroll(module)
         base = self.outbox.parent
@@ -41,6 +41,8 @@ class DistributionTest(TransferFixture):
     def sync(self, directory, **options):
         return feed.sync(directory, self.channel, inbox=self.inbox, **options)
 
+
+class DistributionTest(DistributionFixture):
     def test_rotate_and_catch_up_offline_receiver(self):
         for module in (status, receipts):
             with self.subTest(module=module.__name__):

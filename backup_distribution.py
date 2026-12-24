@@ -15,6 +15,10 @@ from backup_transfer import require
 
 KEY = "transfer-authority.pem"
 DOMAIN = b"SrvrAppRepo/transfer-key-policy/v1\0"
+ROTATED_DOMAIN = b"SrvrAppRepo/transfer-key-policy/v2\0"
+APPROVAL_DOMAIN = b"SrvrAppRepo/transfer-authority-handoff/v1\0"
+APPROVAL_FIELDS = frozenset(("schema", "channel", "stream", "former", "successor", "recovery_key",
+                             "mode", "last_recovery", "revision", "checkpoint", "issued_at"))
 FIELDS = frozenset(("schema", "channel", "stream", "revision", "issued_at", *trust.KEY_FIELDS))
 LIMIT = 256 * 1024
 
@@ -27,12 +31,42 @@ def filename(channel):
     return channel.name + "-keys.signed.json"
 
 
+def check_approval(approval, channel, recovery, now):
+    require(trust.is_key(recovery), "missing recovery pin")
+    transfer.verify(APPROVAL_DOMAIN, approval, recovery, APPROVAL_FIELDS, "authority approval")
+    former = approval["former"]
+    require(approval["recovery_key"] == recovery and approval["channel"] == channel.name
+            and trust.is_key(approval["stream"]) and trust.is_key(approval["checkpoint"])
+            and approval["mode"] in ("rotate", "recover")
+            and type(approval["revision"]) is int and approval["revision"] > 1
+            and isinstance(former, list) and former and all(trust.is_key(k) for k in former)
+            and type(approval["last_recovery"]) is int and 0 <= approval["last_recovery"] <= len(former)
+            and (approval["mode"] == "recover") == (approval["last_recovery"] == len(former))
+            and trust.is_key(approval["successor"])
+            and len(set(former + [approval["successor"], recovery])) == len(former) + 2,
+            "invalid authority handoff or reused authority")
+    issued = records.timestamp(approval["issued_at"])
+    require(issued <= now, "future authority handoff")
+    return issued
+
+
 def validate(packet, channel, authority, now, *, fresh=True):
-    transfer.verify(DOMAIN, packet, authority, FIELDS, "key policy")
+    rotated = isinstance(packet, dict) and "handoff" in packet
+    transfer.verify(ROTATED_DOMAIN if rotated else DOMAIN, packet, authority,
+                    FIELDS | {"handoff"} if rotated else FIELDS, "key policy")
     require(packet["channel"] == channel.name and trust.is_key(packet["stream"])
             and type(packet["revision"]) is int and packet["revision"] > 0, "invalid distribution channel or revision")
-    require(authority not in trust.key_history(packet), "use a separate distribution authority")
+    keys = trust.key_history(packet)
+    require(authority not in keys, "use a separate distribution authority")
     issued = records.timestamp(packet["issued_at"])
+    if rotated:
+        approval = packet["handoff"]
+        require(isinstance(approval, dict), "invalid authority handoff")
+        approved = check_approval(approval, channel, approval.get("recovery_key"), now)
+        require(approval["successor"] == authority and approval["stream"] == packet["stream"]
+                and approval["revision"] <= packet["revision"] and approved <= issued
+                and not keys.intersection(approval["former"] + [approval["recovery_key"]]),
+                "policy does not match authority handoff")
     require(issued <= now, "future key policy")
     require(not fresh or now - issued < trust.MAX_POLICY_AGE, "expired key policy")
     return issued
@@ -40,7 +74,17 @@ def validate(packet, channel, authority, now, *, fresh=True):
 
 def result(packet, authority, status):
     return dict(status=status, channel=packet["channel"], authority=authority, stream=packet["stream"],
-                revision=packet["revision"], issued_at=packet["issued_at"])
+                revision=packet["revision"], issued_at=packet["issued_at"], digest=trust.fingerprint(packet))
+
+
+def sign_and_save(path, channel, payload, key, now):
+    authority = key.public_key().public_bytes_raw().hex()
+    payload["issued_at"] = now.isoformat()
+    packet = transfer.sign(ROTATED_DOMAIN if "handoff" in payload else DOMAIN, payload, key)
+    validate(packet, channel, authority, now)
+    require(len(json.dumps(packet, sort_keys=True).encode()) + 1 <= LIMIT, "key policy too large")
+    records.save(path, packet)
+    return result(packet, authority, "published")
 
 
 def publish(directory, channel, key_dir, action, public=None):
@@ -60,24 +104,23 @@ def publish(directory, channel, key_dir, action, public=None):
             require(previous is not None, "missing authoritative key policy")
             issued = validate(previous, channel, authority, now, fresh=False)
             require(now > issued, "distribution clock did not advance")
-            payload = {k: previous[k] for k in FIELDS}
+            payload = {k: v for k, v in previous.items() if k != "signature"}
             if action != "renew":
                 payload.update(trust.change_keys(previous, action, public))
             payload["revision"] += 1
-        payload["issued_at"] = now.isoformat()
-        packet = transfer.sign(DOMAIN, payload, key)
-        validate(packet, channel, authority, now)
-        require(len(json.dumps(packet, sort_keys=True).encode()) + 1 <= LIMIT, "key policy too large")
-        records.save(path, packet)
-        return result(packet, authority, "published")
+        return sign_and_save(path, channel, payload, key, now)
 
 
-def reconcile(policy, packet):
+def reconcile(policy, packet, *, recovering=False):
     """Catch up across missed revisions without undoing local revocations."""
     known = trust.key_history(packet)
-    require(all(k is None or k in known for k in (policy["active"], policy["staged"])),
-            "key policy omitted a live pin")
     revoked = set(packet["revoked"]) | set(policy["revoked"])
+    live_keys = {policy["active"], policy["staged"]} - {None}
+    if recovering:
+        # Hosts may have received untrusted pins after the recovery snapshot.
+        revoked.update(live_keys)
+    else:
+        require(live_keys <= known, "key policy omitted a live pin")
     retired = (set(packet["retired"]) | set(policy["retired"])) - revoked
 
     def live(pin):
@@ -86,6 +129,27 @@ def reconcile(policy, packet):
 
     return dict(active=live(packet["active"]), staged=live(packet["staged"]),
                 retired=sorted(retired), revoked=sorted(revoked))
+
+
+def check_successor(policy, previous, packet, channel, now):
+    """A new authority must have offline approval rooted in a local, independent pin."""
+    approval = packet.get("handoff") if isinstance(packet, dict) else None
+    if approval is None or trust.fingerprint(approval) == previous.get("handoff"):
+        require(not previous.get("blocked"), "authority blocked pending recovery")
+        require(approval is not None or "handoff" not in previous, "missing authority handoff")
+        return previous["authority"], False
+    check_approval(approval, channel, policy.get("recovery_key"), now)
+    # The offline signer authenticates the entire lineage. An offline endpoint
+    # must still invalidate old pins if it skipped recovery and a later rotation.
+    lineage = previous.get("former", []) + [previous["authority"]]
+    require(approval["former"][:len(lineage)] == lineage
+            and approval["stream"] == previous["stream"] and approval["revision"] > previous["revision"],
+            "unexpected authority history or revision")
+    recovering = approval["last_recovery"] >= len(lineage)
+    require(recovering or not previous.get("blocked"), "authority blocked pending recovery")
+    if not recovering and approval["revision"] == previous["revision"] + 1:
+        require(approval["checkpoint"] == previous["digest"], "conflicting authority checkpoint")
+    return approval["successor"], recovering
 
 
 def sync(directory, channel, *, authority=None, stream=None, minimum=None, inbox=None, url=None, ca_file=None):
@@ -101,13 +165,23 @@ def sync(directory, channel, *, authority=None, stream=None, minimum=None, inbox
     with transfer.locked(endpoint):
         policy = trust.load(directory, channel, endpoint)
         previous = policy.get("distribution")
+        now = utcnow()
+        recovering = False
         if enrolling:
             require(previous is None, "endpoint already follows a policy")
             require(authority not in trust.key_history(policy), "use a separate distribution authority")
         else:
             require(previous is not None, "enroll this endpoint before syncing")
-            authority, stream, minimum = (previous[k] for k in ("authority", "stream", "revision"))
-        issued = validate(packet, channel, authority, utcnow())
+            stream, minimum = previous["stream"], previous["revision"]
+            authority, recovering = check_successor(policy, previous, packet, channel, now)
+        issued = validate(packet, channel, authority, now)
+        local_keys = trust.key_history(policy)
+        require(authority not in local_keys and policy.get("recovery_key") not in trust.key_history(packet),
+                "authority and transfer keys must be separate")
+        if "handoff" in packet:
+            approval = packet["handoff"]
+            require(not local_keys.intersection(approval["former"] + [approval["recovery_key"]]),
+                    "authority and transfer keys must be separate")
         require(packet["stream"] == stream, "wrong distribution stream")
         require(packet["revision"] >= minimum, "key policy rollback")
         digest = trust.fingerprint(packet)
@@ -116,11 +190,13 @@ def sync(directory, channel, *, authority=None, stream=None, minimum=None, inbox
                 require(digest == previous["digest"], "conflicting key policy revision")
                 return result(packet, authority, "unchanged")
             require(issued > records.timestamp(previous["issued_at"]), "key policy time moved backwards")
-        keys = reconcile(policy, packet)
-        emergency = bool(set(keys["revoked"]) - set(policy["revoked"]))
+        keys = reconcile(policy, packet, recovering=recovering)
+        emergency = recovering or bool(set(keys["revoked"]) - set(policy["revoked"]))
         trust.replace_keys(policy, channel, endpoint, keys, emergency=emergency)
         policy["distribution"] = dict(authority=authority, stream=stream, revision=packet["revision"],
                                       issued_at=packet["issued_at"], digest=digest)
+        if "handoff" in packet:
+            policy["distribution"].update(former=approval["former"], handoff=trust.fingerprint(approval))
         records.save(directory / trust.POLICY, policy)
         return result(packet, authority, "enrolled" if enrolling else "updated")
 

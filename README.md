@@ -678,6 +678,12 @@ a private mounted exchange. A sender using a local keyring automatically
 selects a preprovisioned key on activation. Signed policies expire after
 one hour, so run renewal and synchronization workers before relying on them.
 
+For [signing authority rotation and recovery](docs/disaster-recovery.md#replace-a-distribution-signing-authority),
+pin a separate offline recovery key on each host. Planned rotation keeps
+the transfer keys in service. Emergency recovery invalidates the previous
+transfer keys and allows a clean authority to resume from an independently
+verified policy copy without the old private key.
+
 ### Development certificates
 
 `tls-init` creates a dedicated test CA, discards its issuing key and writes a
