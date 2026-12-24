@@ -13,6 +13,10 @@ with `make reference` after installing dependencies. This creates five
 signed packages across independent profile and system catalogs, exports
 public client files and audits both development channels.
 
+For [publisher interruption recovery, package key rotation and emergency
+revocation](docs/publisher-recovery.md), use the matched SrvrOS policy
+tools. Package signing policy is independent of catalog root rotation.
+
 ## Build a development mirror
 
 Use Linux with Python 3.11+, OpenSSL 3, Make and a matched SrvrOS checkout
@@ -75,7 +79,8 @@ or 64 MiB of expanded archives. Shared dependencies count once per plan.
 A particular profile may still have conflicts with installed applications.
 The checks cover the application catalog, excluding the separate CA mirror
 and unreferenced pool files. Plain `publish` still allows deliberately
-incomplete dependency sets for development fixtures.
+incomplete dependency sets for development fixtures until a package
+signing policy is enabled. A policy always enables strict checks.
 
 ### Delegate profile packages
 
@@ -937,11 +942,9 @@ Follow the client rotation steps below.
   lost export before activation. The signer refuses a different request
   at an approved version. Restore the prepared publisher keys from backup
   if lost. Never regenerate keys for an approved request.
-- Check `private/catalog.json` after an interruption. If `root_version`
-  (default 1) has not advanced, repeat the same rotation. If already
-  advanced, run `check`. For an incomplete publication, run
-  `publish --strict` with fresh extras metadata if required, then `check`.
-  This reserves a higher catalog generation under the approved root.
+- Run `repo.py recover` after an interruption. Check `private/catalog.json`.
+  If `root_version` (default 1) has not advanced, repeat the same rotation
+  with the same approval. Otherwise verify with `repo.py check`.
 - With neither the current root key nor a trusted backup, stop signing.
   A new trust anchor requires independent distribution and client
   re-enrollment. `--adopt` cannot recover a missing prior signature.
@@ -966,9 +969,8 @@ roots at `private/roles-N/root.json` and the full public chain under
 `metadata/`. Keep the public roots for offline checks and exports.
 Retire old private role keys securely after checking the transition.
 Only the key set selected by `private/catalog.json` signs new metadata.
-If a publication stops after reservation, repeat `publish --strict` to
-refresh that generation. Inspect any uncommitted role directory before
-retrying a rotation.
+After an interruption, [recover the reserved generation](docs/publisher-recovery.md)
+and inspect its root version before retrying a rotation.
 
 For a new profile, transfer only the latest public root through a trusted
 channel. For an existing profile, communicate the new version and SHA-256

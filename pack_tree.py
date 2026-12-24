@@ -33,7 +33,7 @@ def build(base, revision=1):
         subprocess.run([sys.executable, repo.OS / "tools/pack_runtime_elf.py", binary.parent], check=True)
         source = Path(work) / "recipe.json"
         source.write_text(json.dumps(recipe))
-        repo.package_tool("pack", source, payload, "-o", archive, "--sign-key", state / "publisher.pem")
+        repo.package_tool("pack", source, payload, "-o", archive, "--sign-key", repo.signing_key(state))
     return archive
 
 

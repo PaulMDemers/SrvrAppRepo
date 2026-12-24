@@ -18,6 +18,8 @@ from tuf.ngclient.fetcher import FetcherInterface
 from tuf.api.metadata import Metadata
 from tuf.ngclient import Updater
 
+from cryptography.hazmat.primitives import serialization
+
 import mirror_check
 import repo
 
@@ -81,9 +83,17 @@ def install(url, root, key, store, ids, ca=None):
     bootstrap = root.read_bytes()
     if not 0 < len(bootstrap) <= 4096:
         raise ValueError("invalid system bootstrap root")
-    publisher = key.read_bytes()
+    if key.stat().st_size > 65536:
+        raise ValueError("oversized system publisher pin")
+    publisher = owner = key.read_bytes()
+    history = ""
+    if publisher.startswith(repo.PREFIX):
+        pin = repo.Policy(publisher, "system")
+        history = pin.data.decode("ascii")
+        owner = repo.Ed25519PublicKey.from_public_bytes(bytes.fromhex(pin.owner)).public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
     policy = {"origin": origin, "root": hashlib.sha256(bootstrap).hexdigest(),
-              "publisher": hashlib.sha256(publisher).hexdigest()}
+              "publisher": hashlib.sha256(owner).hexdigest()}
     with (cache / "lock").open("a") as lock, tempfile.TemporaryDirectory(dir=cache) as temp:
         fcntl.flock(lock, fcntl.LOCK_EX)
         key = Path(temp) / "publisher.pub"
@@ -91,9 +101,17 @@ def install(url, root, key, store, ids, ca=None):
         active = cache / "verified"
         metadata = active
         if active.exists() or active.is_symlink():
-            if active.is_symlink() or json.loads((active / "source.json").read_bytes()) != policy:
+            if active.is_symlink():
+                raise ValueError("linked system metadata cache")
+            saved = json.loads((active / "source.json").read_bytes())
+            previous = saved.pop("publisher_policy", "")
+            if saved != policy or not history.startswith(previous):
                 raise ValueError("system repository source differs from the pinned source")
+            if previous != history:
+                repo.replace(active / "source.json", json.dumps(dict(policy, publisher_policy=history)).encode())
         else:
+            if history:
+                policy["publisher_policy"] = history
             metadata = Path(temp) / "initial"
             metadata.mkdir()
             (metadata / "source.json").write_text(json.dumps(policy))

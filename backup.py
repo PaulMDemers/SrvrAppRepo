@@ -108,8 +108,10 @@ def inventory(base, destination=None, *, extra=(), capture=False):
 def check_keys(state, catalog, documents):
     """Match public identities using existing key readers. Never issue new signatures."""
     public = repo.read_public_key(state / "publisher.pub").public_bytes_raw().hex()
-    require(public == (state / "publisher.hex").read_text().strip()
-            == repo.role_signer(state, "publisher").public_key.keyval["public"], "publisher key mismatch")
+    policy = repo.publisher_policy(state, catalog.get("scope", "profile"))
+    require(public == (state / "publisher.hex").read_text().strip() and
+            (policy.active if policy else public) == repo.role_signer(
+                state, repo.signing_key(state).stem).public_key.keyval["public"], "publisher key mismatch")
     current = catalog.get("root_version", 1)
     keys = repo.role_directory(state, current)
     root = repo.Metadata.from_bytes(documents[f"{current}.root"]).signed
@@ -140,7 +142,9 @@ def inspect_publisher(base, minimum_generation):
     targets = release.archived_targets(documents, catalog)
     check_keys(state, catalog, documents)
     pool = base / "public/pool"
-    repo.check_packages(state, pool, targets, scope=scope)
+    policy = repo.publisher_policy(state, scope)
+    # Capture the emergency decision even if deployment of the fix is pending.
+    repo.check_packages(state, pool, targets, scope=scope, historical=True)
     # Withdrawn and superseded archives may still be needed for recovery.
     listed = {mirror_check.archive_name(target) for target in targets.values()}
     for archive in pool.iterdir():
@@ -181,17 +185,20 @@ def inspect_publisher(base, minimum_generation):
                 working_timestamp_sha256=hashlib.sha256(documents["timestamp"]).hexdigest(),
                 root_sha256=hashlib.sha256(documents[f"{current}.root"]).hexdigest(),
                 publisher_sha256=hashlib.sha256((state / "publisher.pub").read_bytes()).hexdigest(),
+                publisher_policy_sha256=policy.digest if policy else None,
                 offline_root="offline_root" in catalog, external_extras="extras_public" in catalog,
                 stores=stores, expires={name: time.isoformat() for name, time in deadlines.items()},
                 expired=sorted(name for name, expiry in deadlines.items() if expiry <= now))
 
 
-def verify_tree(base, expected, minimum_generation, require_fresh, channel_floors=()):
+def verify_tree(base, expected, minimum_generation, require_fresh, channel_floors=(), policy_sha256=None):
     require(not base.is_symlink() and base.is_dir() and not base.stat().st_mode & 0o077,
             "expected a private publisher backup directory")
     report = inventory(base)
     require(report["sha256"] == expected, "backup fingerprint differs from trusted record")
     report.update(inspect_publisher(base, minimum_generation))
+    if policy_sha256 is not None:
+        require(report["publisher_policy_sha256"] == policy_sha256, "publisher policy differs from trusted record")
     for option in channel_floors:
         name, sep, value = option.partition("=")
         store, _, channel = name.rpartition("/")
@@ -230,17 +237,19 @@ def create(source, destination, *, extra=(), minimum_generation=1):
     with new_destination(source, destination, extra) as candidate:
         with (state / "publish.lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            require(not repo.durable.pending(state) and not repo.durable.pending(state / "ca"),
+                    "publication pending, run repo.py recover")
             captured = inventory(source, candidate, extra=extra, capture=True)
         return verify_tree(candidate, captured["sha256"], minimum_generation, False)
 
 
 def recover(backup, expected, *, destination=None, scratch=None, minimum_generation=1, require_fresh=False,
-            channel_floors=()):
+            channel_floors=(), policy_sha256=None):
     require(re.fullmatch(r"[0-9a-f]{64}", expected), "expected a trusted SHA256 fingerprint")
     require(1 <= minimum_generation <= 2147483647, "invalid generation floor")
     source = backup.resolve() / "publisher"
     if destination is None and scratch is None:
-        return verify_tree(source, expected, minimum_generation, require_fresh, channel_floors)
+        return verify_tree(source, expected, minimum_generation, require_fresh, channel_floors, policy_sha256)
     require(destination is None or scratch is None, "choose a restore or a drill")
     require(not source.is_symlink() and source.is_dir() and not source.stat().st_mode & 0o077,
             "expected a private publisher backup directory")
@@ -252,7 +261,7 @@ def recover(backup, expected, *, destination=None, scratch=None, minimum_generat
         target = Path(tmp) / "drill" if tmp is not None else destination
         with new_destination(backup.resolve(), target) as candidate:
             inventory(source, candidate)
-            return verify_tree(candidate, expected, minimum_generation, require_fresh, channel_floors)
+            return verify_tree(candidate, expected, minimum_generation, require_fresh, channel_floors, policy_sha256)
 
 
 def main():
@@ -266,6 +275,7 @@ def main():
         command = commands.add_parser(action)
         command.add_argument("backup", type=Path)
         command.add_argument("--sha256", required=True, help="trusted fingerprint recorded at creation")
+        command.add_argument("--policy-sha256", help="independently recorded current publisher policy digest")
         command.add_argument("--min-generation", type=int, default=1, help="minimum publisher reservation")
         command.add_argument("--min-channel", action="append", default=[], metavar="STORE/CHANNEL=GENERATION",
                              help="require a promoted channel at or above its recorded floor, repeatable")
@@ -280,7 +290,7 @@ def main():
     else:
         result = recover(args.backup, args.sha256, destination=getattr(args, "destination", None),
                          scratch=getattr(args, "scratch", None), minimum_generation=args.min_generation,
-                         require_fresh=args.require_fresh, channel_floors=args.min_channel)
+                         require_fresh=args.require_fresh, channel_floors=args.min_channel, policy_sha256=args.policy_sha256)
     print(json.dumps(dict(result, action=args.action, ok=True, checked_at=datetime.now(timezone.utc).isoformat()),
                      sort_keys=True))
 
