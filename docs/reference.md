@@ -94,7 +94,8 @@ Run `make vm-reference` for a fully automated test. It creates fresh
 mirrors on ephemeral ports and provisions both sets of public files
 in one disposable guest. It installs Units and tree, promotes the
 system release first, verifies that the profile still sees generation 1,
-then promotes the profile and checks both stores. The test leaves
+then renews the profile's original package set at generation 3. It promotes
+the staged profile update at generation 4 and checks both stores. The test leaves
 your development mirrors untouched. To exercise the two packages
 separately, run `make vm-units`, then `make vm-tree`.
 
@@ -112,6 +113,9 @@ base=build/reference/profile
 .venv/bin/python release.py --base "$base" --min-hours 6 promote 2 development
 ```
 
-Use the actual generation reported by the publisher for later updates.
-Recheck HTTPS with `--min-generation 2`. Run `srvpkg update` in the guest,
+This example assumes no renewals since the initial build. Use the actual
+staged generation for promotion and the returned channel generation for
+the HTTPS audit floor (`--min-generation 2` in this example). See
+[automatic renewal](../README.md#renew-release-channels) to keep serving
+a selected release when other channels advance. Run `srvpkg update` in the guest,
 then review **Updates** in Packages. Use Ctrl+C to stop each server.

@@ -86,8 +86,13 @@ def exercise(send, profile, system):
     if b"srvros.tree" in previous:
         raise RuntimeError("system package appeared in the profile list")
 
+    # The served profile channel can renew the old selection even after
+    # revision 2 is staged. The next promotion must clear the new floor.
+    release.release(profile, profile / "releases", "renew", channel="development")
+    send(run + "list.sh", b"Repository generation 3:", b"org.srvrtools.units\t1.0.0-1",
+         b"profile-listed", ok)
     release.release(profile, profile / "releases", "promote", 2, "development")
-    send(run + "upgrade.sh", b"Repository generation 2:", b"org.srvrtools.units\t1.0.0-2",
+    send(run + "upgrade.sh", b"Repository generation 4:", b"org.srvrtools.units\t1.0.0-2",
          b"0.5 GiB", b"profile-upgraded", ok)
     checked = send(tool + "check", b"Checked srvros.tree 1.0.0-2", ok)
     if b"org.srvrtools.units" in checked:
@@ -107,7 +112,7 @@ def main():
                              client=pins / "system")
             with serving(apps, profile), serving(shared, system):
                 boot(work, disk, iso, session=lambda send: exercise(send, profile, system))
-    print("PASS: separate HTTPS reference channels, independent promotion, upgrades and scope isolation")
+    print("PASS: HTTPS channel renewal, independent promotion, upgrades and scope isolation")
 
 
 if __name__ == "__main__":
