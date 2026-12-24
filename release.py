@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage, promote and independently renew signed release channels."""
+"""Stage, promote, renew and retire signed release generations."""
 import argparse
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,20 +39,25 @@ def read_tree(tree, current, delegated):
     return mirror_check.read_metadata(metadata, current, delegated)
 
 
-def verify_metadata(base, tree, catalog, minimum_hours):
-    """Recheck the actual release tree and the authoritative publisher pins."""
+def pinned_documents(base, tree, catalog):
     state = base / "private"
-    version = catalog["version"]
     current = catalog.get("root_version", 1)
     delegated = "delegated" in catalog
     documents = read_tree(tree, current, delegated)
     for step in range(1, current + 1):
         expected = (repo.role_directory(state, step) / "root.json").read_bytes()
         require(documents[f"{step}.root"] == expected, "release root differs from publisher")
-    targets = mirror_check.verified_targets(documents, (state / "root.json").read_bytes(), catalog)
+    return documents
+
+
+def verify_metadata(base, tree, catalog, minimum_hours):
+    """Recheck the actual release tree and the authoritative publisher pins."""
+    documents = pinned_documents(base, tree, catalog)
+    targets = mirror_check.verified_targets(documents, documents["1.root"], catalog)
     exact_tree(tree / "pool", (mirror_check.archive_name(item) for item in targets.values()))
     scope = catalog.get("scope", "profile")
-    return report(documents, targets, version, current, delegated, scope, minimum_hours), targets
+    return report(documents, targets, catalog["version"], catalog.get("root_version", 1),
+                  "delegated" in catalog, scope, minimum_hours), targets
 
 
 def verify(base, tree, catalog, minimum_hours):
@@ -99,8 +105,13 @@ def locked_store(base, store, action):
     require(store != base and not any(store.is_relative_to((base / name).resolve())
                                       for name in ("private", "public")), "choose a separate release store")
     state = base / "private"
-    store.mkdir(parents=True, exist_ok=True)
-    with (state / "publish.lock").open("rb") as publisher, (store / ".lock").open("a") as lock:
+    if action == "gc":
+        require(store.is_dir() and not (store / ".lock").is_symlink() and (store / ".lock").is_file(),
+                "expected an initialized release store")
+    else:
+        store.mkdir(parents=True, exist_ok=True)
+    mode = "rb" if action == "gc" else "a"
+    with (state / "publish.lock").open("rb") as publisher, (store / ".lock").open(mode) as lock:
         # Both renewal and promotion can allocate a signed generation.
         writing = action in ("renew", "promote")
         fcntl.flock(publisher, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
@@ -299,6 +310,142 @@ def renew_due(base, store, within_hours=8):
     return results
 
 
+def gc_inventory(base, directory, generation, scope, pending):
+    """Validate the managed layout, allowing missing entries only after a GC rename."""
+    files, directories = [], []
+    device = directory.parent.stat().st_dev
+    size = 0
+
+    def children(path, allowed):
+        info = path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_dev == device, f"unsafe release directory {path}")
+        names = {entry.name for entry in path.iterdir()}
+        require(names <= allowed if pending else names == allowed, f"unexpected release contents in {path}")
+        if path != directory:
+            directories.append(path.relative_to(directory))
+        return names
+
+    def record(path):
+        nonlocal size
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_dev == device,
+                f"unsafe release file {path}")
+        size += info.st_size
+        if path != directory / "catalog.json":
+            files.append(path.relative_to(directory))
+
+    top = children(directory, {"catalog.json", "public"})
+    expires, trash = None, directory
+    if top:
+        snapshot = directory / "catalog.json"
+        record(snapshot)
+        digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        trash = directory.parent / f".gc-{generation}-{digest}"
+        require(not pending or directory == trash, "interrupted collection catalog changed")
+        catalog = repo.read_catalog(directory, publisher_state=base / "private")
+        require(catalog["version"] == generation and catalog.get("scope", "profile") == scope,
+                f"wrong generation or scope in {directory}")
+        tree = directory / "public"
+        names = children(tree, {"metadata", "pool"}) if "public" in top else set()
+        if "metadata" in names:
+            roles = (*mirror_check.root_history(catalog.get("root_version", 1)),
+                     *mirror_check.index_roles("delegated" in catalog))
+            metadata = tree / "metadata"
+            for name in children(metadata, {name + ".json" for _, name, _, _ in roles}):
+                record(metadata / name)
+        if "pool" in names:
+            pool = tree / "pool"
+            archives = {item["path"].removeprefix("pool/") for item in catalog["packages"].values()}
+            for name in children(pool, archives):
+                record(pool / name)
+        if not pending:
+            # Authenticate old snapshots at a time when all their roles were valid.
+            # Only this inventory accepts historical metadata, never serving or signing.
+            documents = pinned_documents(base, tree, catalog)
+            earliest = min(repo.Metadata.from_bytes(data).signed.expires for data in documents.values())
+            targets = mirror_check.verified_targets(documents, documents["1.root"], catalog,
+                                                    now=earliest - timedelta(microseconds=1))
+            repo.check_packages(base / "private", tree / "pool", targets, strict=False)
+            expires = repo.Metadata.from_bytes(documents["timestamp"]).signed.expires
+    return size, expires, trash, files, directories
+
+
+def remove_generation(path, trash, files, directories):
+    # Renaming commits the decision. Keep the catalog as an inventory
+    # until all other files and subdirectories are gone.
+    if path != trash:
+        path.rename(trash)
+    for item in files:
+        (trash / item).unlink()
+    for item in reversed(directories):
+        (trash / item).rmdir()
+    (trash / "catalog.json").unlink(missing_ok=True)
+    trash.rmdir()
+
+
+def collect(base, store, *, keep=3, grace_hours=24, pins=(), apply=False):
+    """Preview or apply retention to one locked release store."""
+    require(type(keep) is int and keep >= 0, "expected a nonnegative inactive generation count")
+    require(type(grace_hours) is int and 0 <= grace_hours <= 87600, "expected 0 to 87600 grace hours")
+    require(type(apply) is bool, "expected an explicit boolean for apply")
+    pins = tuple(pins)
+    base, store = base.resolve(), store.resolve()
+    with locked_store(base, store, "gc") as (publisher, identity):
+        ceiling = publisher.get("reserved_version", publisher["version"])
+        active = {name: channel_generation(store / name) for name in CHANNELS}
+        releases, pending = {}, set()
+        for path in store.iterdir():
+            if path.name in CHANNELS:
+                continue
+            require(not path.is_symlink(), f"unexpected release store link {path}")
+            if not path.name.startswith(("generation-", ".gc-")):
+                continue
+            match = re.fullmatch(r"generation-([1-9][0-9]*)|\.gc-([1-9][0-9]*)-[0-9a-f]{64}", path.name)
+            require(match, f"unmanaged generation name {path}")
+            number = int(match[1] or match[2])
+            require(number <= ceiling and number not in releases, f"conflicting or unreserved generation {number}")
+            releases[number] = path
+            if match[2]:
+                pending.add(number)
+
+        available = releases.keys() - pending
+        require(all(not n or n in available for n in active.values()), "dangling release channel")
+        require(publisher["version"] not in pending, "current publisher generation pending deletion")
+        require(all(type(n) is int and n in available for n in pins), "unknown pinned generation")
+        current = publisher["version"]
+        inactive = available - set(active.values()) - {current}
+        recent = set(sorted(inactive, reverse=True)[:keep])
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=grace_hours)
+        retained, candidates, removals = [], [], []
+        total = 0
+        # Preflight the entire store before moving even one generation.
+        for n, path in sorted(releases.items()):
+            size, expires, trash, files, directories = gc_inventory(base, path, n, identity["scope"], n in pending)
+            reasons = [name for name, version in active.items() if n == version]
+            if n == current:
+                reasons.append("publisher")
+            if n in pins:
+                reasons.append("pinned")
+            if n in recent:
+                reasons.append("recent")
+            if expires and expires > cutoff:
+                reasons.append("expiry-grace")
+            if reasons:
+                retained.append(dict(generation=n, reasons=reasons))
+                continue
+            candidates.append(n)
+            total += size
+            removals.append((path, trash, files, directories))
+
+        if apply:
+            for removal in removals:
+                require(all(channel_generation(store / name) == active[name] for name in CHANNELS),
+                        "channel changed during collection")
+                remove_generation(*removal)
+        return dict(dry_run=not apply, retained=retained, candidates=candidates, pending=sorted(pending),
+                    bytes=total, removed=candidates if apply else [])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=repo.HERE / "build")
@@ -319,8 +466,20 @@ def main():
     due.add_argument("--within-hours", type=int, default=8, metavar="HOURS")
     due.add_argument("--every-minutes", type=int, metavar="MINUTES",
                      help="keep running in the foreground and repeat after each pass")
+    gc = commands.add_parser("gc", help="preview collection of expired, inactive release generations")
+    gc.add_argument("--keep", type=int, default=3, help="retain this many newest inactive releases (default 3)")
+    gc.add_argument("--grace-hours", type=int, default=24, help="wait after signed timestamp expiry (default 24)")
+    gc.add_argument("--pin", type=int, action="append", default=[], help="protect a generation for this pass, repeatable")
+    gc.add_argument("--apply", action="store_true", help="remove eligible generations and finish interrupted removals")
     args = parser.parse_args()
     store = args.store or args.base / "releases"
+    if args.action == "gc":
+        if args.min_hours:
+            parser.error("use --grace-hours for gc")
+        result = collect(args.base, store, keep=args.keep, grace_hours=args.grace_hours,
+                         pins=args.pin, apply=args.apply)
+        print(json.dumps(result, sort_keys=True))
+        return
     if args.action == "renew-due":
         if args.min_hours or not 1 <= args.within_hours <= 23:
             parser.error("use --within-hours 1..23 for renew-due")
