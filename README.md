@@ -8,6 +8,11 @@ signs the catalog with [python-tuf](https://github.com/theupdateframework/python
 The native client uses the same package verification and profile installer as
 Files and local `srvpkg install FILE`.
 
+For a complete example, [build both reference mirrors](docs/reference.md)
+with `make reference` after installing dependencies. This creates five
+signed packages across independent profile and system catalogs, exports
+public client files and audits both development channels.
+
 ## Build a development mirror
 
 Use Linux with Python 3.11+, OpenSSL 3, Make and a matched SrvrOS checkout
