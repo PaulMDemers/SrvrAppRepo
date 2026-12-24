@@ -50,9 +50,10 @@ def mirror(base):
             server.shutdown()
 
 
-def system_iso(base, policy, live=False, source=None, power=False, omit_key=False):
+def system_iso(base, policy, live=False, source=None, power=False, omit_key=False, client=None):
     """Append a throwaway root only to a private copy of the boot archive."""
     build = repo.OS / "build"
+    ca = client / "ca.pem" if client else base / "private/tls/ca.pem"
     archive = base / "initramfs.tar"
     bundle = "./etc/ssl/certs/ca-certificates.crt"
     with tarfile.open(build / "initramfs.tar") as src, tarfile.open(
@@ -61,7 +62,7 @@ def system_iso(base, policy, live=False, source=None, power=False, omit_key=Fals
         for member in src:
             data = src.extractfile(member) if member.isfile() else None
             if member.name == bundle:
-                anchors = data.read() + (base / "private/tls/ca.pem").read_bytes()
+                anchors = data.read() + ca.read_bytes()
                 member.size = len(anchors)
                 data = io.BytesIO(anchors)
             if policy and member.name == "./etc/ssl/ca-update.conf":
@@ -72,7 +73,7 @@ def system_iso(base, policy, live=False, source=None, power=False, omit_key=Fals
         if power:
             dst.add(build / "srvrapprepo/cut.elf", arcname="./cut")
         if live and not omit_key:
-            key = base / "private/publisher.hex"
+            key = client / "srvpkg-system.pub" if client else base / "private/publisher.hex"
             key.chmod(0o644)
             dst.add(key, arcname="./etc/srvpkg-system.pub")
         if source:
@@ -840,7 +841,7 @@ def live_commands(base, send, phase, startup):
         send("run /usr/bin/srvapp run example.system-hello -- --check", b"exited status=1")
 
 
-def boot(base, disk, iso, system=False, automatic=False, background=False, catalog=None, addons=False, live=None):
+def boot(base, disk, iso, system=False, automatic=False, background=False, catalog=None, addons=False, live=None, session=None):
     trust = b"System CA bundle: /etc/ssl/certs/ca-certificates.crt" if system else b"CA file SHA-256:"
     accel = ["-enable-kvm", "-cpu", "host"] if os.access("/dev/kvm", os.W_OK) else []
     cmd = ["qemu-system-x86_64", *accel, "-M", "q35", "-m", "512M",
@@ -895,6 +896,8 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
 
         try:
             startup = send("")
+            if session:
+                return session(send)
             if live:
                 return live_commands(base, send, live, startup)
             if addons:

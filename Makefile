@@ -4,7 +4,7 @@ export SRVROS
 
 CRASH_TESTS := vm-crash-rollback vm-coordinated-rollback vm-new-dependency-rollback \
                vm-rollback-auto-remove vm-rollback-auto-clean vm-auto-resume
-VM_TESTS := vm vm-tree vm-units vm-delegations vm-package-browser vm-system-browser \
+VM_TESTS := vm vm-reference vm-tree vm-units vm-delegations vm-package-browser vm-system-browser \
             vm-live-repository vm-automatic-system vm-live-system vm-power-recovery vm-system-packages \
             vm-system-ca vm-auto-ca vm-background-ca vm-catalog vm-app-updates \
             vm-dependency-updates vm-missing-dependencies vm-auto-remove vm-auto-clean \
@@ -39,6 +39,8 @@ $(VM_TESTS) vm-all: build
 		echo "Running $$scenario"; \
 		if [ "$$scenario" = vm ]; then \
 			$(PYTHON) vm_smoke.py; \
+		elif [ "$$scenario" = vm-reference ]; then \
+			$(PYTHON) vm_reference.py; \
 		else \
 			$(PYTHON) vm_smoke.py "--$${scenario#vm-}"; \
 		fi; \

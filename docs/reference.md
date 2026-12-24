@@ -90,9 +90,13 @@ srvpkg system install --repo srvros.tree
 srvpkg system check
 ```
 
-For fully automated guest tests using throwaway images, run
-`make vm-units`, then `make vm-tree`. These tests create independent
-short-lived mirrors and clean up their guests.
+Run `make vm-reference` for a fully automated test. It creates fresh
+mirrors on ephemeral ports and provisions both sets of public files
+in one disposable guest. It installs Units and tree, promotes the
+system release first, verifies that the profile still sees generation 1,
+then promotes the profile and checks both stores. The test leaves
+your development mirrors untouched. To exercise the two packages
+separately, run `make vm-units`, then `make vm-tree`.
 
 ## Publish a new release
 
