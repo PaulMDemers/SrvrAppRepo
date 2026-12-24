@@ -22,6 +22,7 @@ import mirror_check
 import release_monitor as monitor
 import release_storage as storage
 import repo
+import publisher_io as durable
 
 CHANNELS = ("development", "testing", "stable")
 DEFAULT_KEEP = 3
@@ -66,6 +67,10 @@ def verify_metadata(base, tree, catalog, minimum_hours):
     targets = mirror_check.verified_targets(documents, documents["1.root"], catalog)
     exact_tree(tree / "pool", (mirror_check.archive_name(item) for item in targets.values()))
     scope = catalog.get("scope", "profile")
+    policy = repo.publisher_policy(base / "private", scope)
+    if policy:
+        for target in targets.values():
+            policy.check(target.custom)
     return report(documents, targets, catalog["version"], catalog.get("root_version", 1),
                   "delegated" in catalog, scope, minimum_hours), targets
 
@@ -131,6 +136,11 @@ def locked_store(base, store, action):
         writing = action in ("renew", "promote")
         fcntl.flock(publisher, fcntl.LOCK_EX if writing else fcntl.LOCK_SH)
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if durable.pending(state):
+            if writing:
+                durable.recover(state, base / "public", state / "catalog.json", repo.replace)
+            elif action != "health":
+                raise ValueError("publication pending, run repo.py recover")
         catalog = repo.read_catalog(state)
         # A store belongs to one mirror, including across top-level key rotations.
         identity = dict(root=hashlib.sha256((state / "root.json").read_bytes()).hexdigest(),
@@ -155,6 +165,7 @@ def switch_channel(link, previous, generation):
             candidate.symlink_to(f"generation-{generation}/public", target_is_directory=True)
             require(channel_generation(link) == previous, "channel changed during operation")
             os.replace(candidate, link)
+            durable.sync(link.parent)
 
 
 def check_channel(base, channel):
@@ -213,7 +224,8 @@ def reissue(base, store, link, previous, publisher, source, targets, minimum_hou
         # An interruption may skip a version but must never reuse one that
         # was visible, including in another store sharing this publisher.
         repo.replace(state / "catalog.json", json.dumps(dict(publisher, reserved_version=version)).encode())
-        candidate.rename(directory)
+        durable.tree(candidate)
+        durable.move(candidate, directory)
         switch_channel(link, previous, version)
     return dict(result, channel=link.name, previous_generation=previous, source_generation=source["version"])
 
@@ -232,7 +244,9 @@ def promote_from(base, store, publisher, source_name, generation, link, old, min
         # Compare signed package versions, not just generation numbers.
         previous = store / f"generation-{old}"
         active = release_catalog(base, previous, old)
-        verify_metadata(base, previous / "public", active, 0)
+        # An emergency promotion can replace a revoked previous release.
+        mirror_check.verified_targets(pinned_documents(base, previous / "public", active),
+                                      (base / "private/root.json").read_bytes(), active)
         for key, entry in active["packages"].items():
             candidate = source["packages"].get(key)
             if candidate is None:
@@ -259,6 +273,7 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0,
     with locked_store(base, store, action) as (publisher, identity):
         # A reservation belongs to the publisher, never to a package selection.
         catalog = publisher.copy()
+        catalog.pop("publisher_policy", None)
         floor = catalog.pop("reserved_version", catalog["version"])
         if action in ("promote", "renew"):
             link = store / channel
@@ -305,7 +320,9 @@ def release(base, store, action, generation=None, channel=None, minimum_hours=0,
                 budget.finish(candidate, report)
                 if not pin.exists():
                     repo.replace(pin, json.dumps(identity, sort_keys=True).encode())
-                candidate.rename(directory)
+                durable.tree(candidate)
+                durable.move(candidate, directory)
+                durable.sync(store.parent)
                 return report
         if action == "check":
             return checked_release(base, directory, generation, minimum_hours)
@@ -396,7 +413,7 @@ def gc_inventory(base, directory, generation, scope, pending, *, full=False):
         if not pending:
             documents = pinned_documents(base, tree, catalog)
             targets = archived_targets(documents, catalog)
-            repo.check_packages(base / "private", tree / "pool", targets, strict=full, scope=scope)
+            repo.check_packages(base / "private", tree / "pool", targets, strict=full, scope=scope, historical=True)
             expires = repo.Metadata.from_bytes(documents["timestamp"]).signed.expires
     return size, expires, trash, files, directories
 
@@ -405,13 +422,14 @@ def remove_generation(path, trash, files, directories):
     # Renaming commits the decision. Keep the catalog as an inventory
     # until all other files and subdirectories are gone.
     if path != trash:
-        path.rename(trash)
+        durable.move(path, trash)
     for item in files:
         (trash / item).unlink()
     for item in reversed(directories):
         (trash / item).rmdir()
     (trash / "catalog.json").unlink(missing_ok=True)
     trash.rmdir()
+    durable.sync(trash.parent)
 
 
 def validate_retention(keep, grace_hours, pins):
@@ -524,6 +542,8 @@ def health_channels(base, store, publisher, report, now, required, warn_hours, r
             report["channels"][name] = dict(info, status="warning" if warnings else "ok")
         except RELEASE_ERRORS as error:
             code = "metadata-expired" if str(error).startswith("expired ") else "channel-invalid"
+            if str(error).startswith("revoked package release "):
+                code = "package-revoked"
             report["channels"][name] = dict(status="error", reason=code, generation=active.get(name))
             alerts.append(monitor.alert(code, name))
     if len(active) == len(CHANNELS) and not any(active.values()):
@@ -548,7 +568,15 @@ def health_report(base, store, *, required=(), warn_hours=8, root_warn_days=30, 
     try:
         with locked_store(base, store, "health") as (publisher, identity):
             now = datetime.now(timezone.utc)
+            if durable.pending(base / "private") or durable.pending(base / "private/ca"):
+                alerts.append(monitor.alert("publication-pending", "store"))
             report.update(timestamp=now.isoformat(), scope=identity["scope"], publisher_sha256=identity["publisher"])
+            pin = repo.publisher_policy(base / "private", identity["scope"])
+            if pin:
+                report["publisher_policy_sha256"] = pin.digest
+                if any((name, entry["info"]["custom"]["version"], str(entry["info"]["custom"]["revision"]))
+                       in pin.revoked for name, entry in publisher["packages"].items()):
+                    alerts.append(monitor.alert("package-revoked", "publisher"))
             active = health_channels(base, store, publisher, report, now, required, warn_hours, root_warn_days, full)
             try:
                 policy = storage.load(store) or storage.DEFAULTS

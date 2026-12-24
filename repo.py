@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 
+import publisher_io as durable
+from publisher_io import replace
 import mirror_check
 import mirror_tls
 
@@ -33,11 +35,43 @@ HERE = Path(__file__).resolve().parent
 OS = Path(os.environ.get("SRVROS", HERE.parent / "SrvrOS")).resolve()
 
 
-def replace(path, data):
-    with tempfile.TemporaryDirectory(dir=path.parent) as stage:
-        temporary = Path(stage) / "new"
-        temporary.write_bytes(data)
-        os.replace(temporary, path)
+sys.path.insert(0, str(OS / "tools"))
+from srvpkg_policy import Policy, PREFIX
+sys.path.pop(0)
+
+
+def publisher_policy(state, scope):
+    if not (state / "catalog.json").exists():
+        return None
+    catalog = read_catalog(state)
+    if "publisher_policy" not in catalog:
+        return None
+    value = catalog["publisher_policy"]
+    if not isinstance(value, str):
+        raise ValueError("malformed publisher policy")
+    owner = read_public_key(state / "publisher.pub").public_bytes_raw().hex()
+    return Policy(value.encode("ascii"), scope, owner)
+
+
+def signing_key(state):
+    scope = read_catalog(state).get("scope", "profile")
+    policy = publisher_policy(state, scope)
+    if policy and policy.active != policy.owner:
+        return state / f"publisher-{policy.active}.pem"
+    return state / "publisher.pem"
+
+
+def recover(base):
+    results = {}
+    for name, state, public, record in (
+        ("packages", base / "private", base / "public", "catalog.json"),
+        ("ca", base / "private/ca", base / "public/trust", "generation"),
+    ):
+        if state.is_dir():
+            with (state / "publish.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                results[name] = durable.recover(state, public, state / record, replace)
+    return results
 
 
 def signed(role, state, name=None):
@@ -78,6 +112,8 @@ def initialize(base, system=False, offline=False):
     if offline:
         catalog["offline_root"] = None
     (state / "catalog.json").write_text(json.dumps(catalog))
+    durable.tree(state)
+    durable.sync(base)
     if offline:
         request_root(base)
     for filename in ("root.json", "publisher.pub" if system else "publisher.hex"):
@@ -174,7 +210,7 @@ def build_app(base, name, revision, *, hello_revision=None, hello_before=None, s
             shutil.copyfile(assets / "manifest.json", contents / "manifest.json")
         source = work / "recipe.json"
         source.write_text(json.dumps(recipe))
-        package_tool("pack", source, payload, "-o", out, "--sign-key", base / "private/publisher.pem")
+        package_tool("pack", source, payload, "-o", out, "--sign-key", signing_key(base / "private"))
     print(out)
     return out
 
@@ -187,9 +223,32 @@ def release(item):
     return (*map(int, item["version"].split(".")), item["revision"])
 
 
-def verified_manifest(state, staged, scope="profile"):
+def verified_manifest(state, staged, scope="profile", historical=False, *, retain=False):
     key = "--system-key" if scope == "system" else "--trusted-key"
-    package_tool("verify", staged, key, state / "publisher.pub")
+    policy = publisher_policy(state, scope)
+    if policy:
+        with tempfile.TemporaryDirectory() as work:
+            pin = Path(work) / "publisher.pin"
+            if retain:
+                raw = policy.kept.get(durable.digest(staged.read_bytes()), policy.active)
+                pin.write_bytes(Ed25519PublicKey.from_public_bytes(bytes.fromhex(raw)).public_bytes(
+                    serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+                package_tool("verify", staged, key, pin)
+            elif historical:
+                # Inventory only. Check against previously authorized signing keys
+                # without making a retained generation eligible for deployment.
+                keys = []
+                for raw in sorted(policy.keys):
+                    path = Path(work) / raw
+                    path.write_bytes(Ed25519PublicKey.from_public_bytes(bytes.fromhex(raw)).public_bytes(
+                        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+                    keys.extend((key, path))
+                package_tool("verify", staged, *keys)
+            else:
+                pin.write_bytes(policy.data)
+                package_tool("verify", staged, key, pin)
+    else:
+        package_tool("verify", staged, key, state / "publisher.pub")
     manifest = json.loads(package_tool("inspect", staged))["manifest"]
     if manifest["scope"] != scope or any(f.get("size", 0) > 16 << 20 for f in manifest["files"]):
         raise ValueError(f"unsupported {scope} payload")
@@ -211,7 +270,7 @@ def import_package(state, pool, filename, scope="profile"):
             if path.read_bytes() != data:
                 raise ValueError("immutable archive mismatch")
         else:
-            os.link(staged, path)
+            staged.rename(path)
     target = TargetFile.from_data("pool/" + path.name, data, ["sha256"])
     target.unrecognized_fields["custom"] = {k: manifest[k] for k in ("id", "name", "version", "revision")}
     if scope == "system":
@@ -228,12 +287,15 @@ def read_public_key(path):
 
 def extras_init(base, publisher):
     """Provision a separate signer with the package publisher's public key."""
-    trusted = read_public_key(publisher)
+    trusted = publisher.read_bytes()
+    if trusted.startswith(PREFIX):
+        Policy(trusted, "profile")
+    else:
+        read_public_key(publisher)
     state = base / "private"
     state.mkdir(mode=0o700, parents=True)
     key = generate_key(state, "extras")
-    (state / "publisher.pub").write_bytes(trusted.public_bytes(
-        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+    (state / "publisher.pub").write_bytes(trusted)
     public = base / "extras.pub"
     with public.open("xb") as stream:
         stream.write(key.public_key().public_bytes(
@@ -314,6 +376,7 @@ def ca_publish(base, bundle, now=None):
     with (state / "publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         generation = state / "generation"
+        durable.recover(state, public, generation, replace)
         version = int(generation.read_text()) + 1 if generation.exists() else 1
         digest = hashlib.sha256(data).hexdigest()
         path = f"pool/{digest}.pem"
@@ -326,9 +389,9 @@ def ca_publish(base, bundle, now=None):
             target.verify_length_and_hashes(archive.read_bytes())
         else:
             replace(archive, data)
-        replace(generation, str(version).encode())
-        for name, content in documents:
-            replace(public / "metadata" / (name + ".json"), content)
+        for directory in (public / "pool", public, public.parent, base):
+            durable.sync(directory)
+        durable.commit(state, public, generation, str(version).encode(), documents, replace)
         print(f"Published CA generation {version} with {stats['x509']} roots, SHA256 {digest}")
 
 
@@ -444,7 +507,7 @@ def next_generation(catalog):
     return version
 
 
-def check_packages(state, pool, targets, staged=None, strict=True, destination=None, scope="profile"):
+def check_packages(state, pool, targets, staged=None, strict=True, destination=None, scope="profile", historical=False):
     def local_file(name, length):
         path = pool / name
         if staged and (staged / name).exists() and not path.exists() and not path.is_symlink():
@@ -453,10 +516,10 @@ def check_packages(state, pool, targets, staged=None, strict=True, destination=N
             raise ValueError(f"missing, linked or wrong length archive {name}")
         return path.read_bytes()
 
-    check_archives(state, targets, local_file, strict=strict, destination=destination, scope=scope)
+    check_archives(state, targets, local_file, strict=strict, destination=destination, scope=scope, historical=historical)
 
 
-def check_archives(state, targets, read_archive, *, strict=True, destination=None, scope="profile"):
+def check_archives(state, targets, read_archive, *, strict=True, destination=None, scope="profile", historical=False):
     """Verify one bounded archive at a time, then check the whole dependency graph."""
     manifests = {}
     with tempfile.TemporaryDirectory() as tmp:
@@ -470,7 +533,7 @@ def check_archives(state, targets, read_archive, *, strict=True, destination=Non
                 raise ValueError(f"immutable archive mismatch for {name}")
             if strict:
                 copy.write_bytes(data)
-                manifest = verified_manifest(state, copy, scope)
+                manifest = verified_manifest(state, copy, scope, historical)
                 expected = {k: manifest[k] for k in ("id", "name", "version", "revision")}
                 if scope == "system":
                     expected["scope"] = "system"
@@ -517,7 +580,8 @@ def export(base, destination):
         check(base, tree)
         if destination.exists() or destination.is_symlink():
             raise ValueError("export destination already exists")
-        tree.rename(destination)
+        durable.tree(tree)
+        durable.move(tree, destination)
     print(f"Exported verified application mirror to {destination}")
 
 
@@ -528,13 +592,17 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
     with (state / "publish.lock").open("a") as lock, tempfile.TemporaryDirectory(dir=state) as work:
         fcntl.flock(lock, fcntl.LOCK_EX)
         staged = Path(work)
+        if dry_run and durable.pending(state):
+            raise ValueError("publication pending, run repo.py recover")
+        if not dry_run:
+            durable.recover(state, public, state / "catalog.json", replace)
         catalog = read_catalog(state)
         version = next_generation(catalog)
         catalog.pop("reserved_version", None)
         scope = catalog.get("scope", "profile")
         if (delegate or reclaim) and (rotate or scope == "system"):
             raise ValueError("change delegations separately on a profile mirror")
-        if scope == "system":
+        if scope == "system" or "publisher_policy" in catalog:
             strict = True
         if "offline_root" in catalog:
             if not catalog["offline_root"]:
@@ -641,17 +709,21 @@ def publish(base, archives, now=None, *, strict=False, dry_run=False, withdraw=(
         for target in targets.values():
             name = mirror_check.archive_name(target)
             if (staged / name).exists() and not (pool / name).exists():
-                os.link(staged / name, pool / name)
+                durable.sync(staged / name)
+                durable.move(staged / name, pool / name)
+        new_roles = None
         if rotate and signed_root is None:
             destination = role_directory(state, current)
             if destination.exists() or destination.is_symlink():
                 raise ValueError("uncommitted role directory exists, inspect before retrying")
-            keys.rename(destination)
+            durable.tree(keys)
+            new_roles = (keys, destination)
         # Reserve this version before exposing it. After interruption a fresh
         # publish can skip a version but must never reuse it for different bytes.
-        replace(state / "catalog.json", json.dumps(catalog).encode())
-        for name, data in documents:
-            replace(metadata / (name + ".json"), data)
+        for directory in (pool, public, base):
+            durable.sync(directory)
+        durable.commit(state, public, state / "catalog.json", json.dumps(catalog).encode(), documents, replace,
+                       new_roles=new_roles)
         if rotate:
             root = role_directory(state, current) / "root.json"
             print(f"Root version {current} at {root} SHA256 {hashlib.sha256(root.read_bytes()).hexdigest()}")
@@ -684,6 +756,7 @@ def main():
             dependency = command.add_mutually_exclusive_group()
             dependency.add_argument("--standalone", action="store_true", help="bundle the greeting without Hello")
             dependency.add_argument("--hello-revision", type=int, help="pin the required Hello revision")
+    commands.add_parser("recover", help="reconcile interrupted package and CA publications")
     commands.add_parser("check", help="verify published metadata, packages and dependency plans offline")
     commands.add_parser("export", help="copy verified application mirror to a new directory").add_argument(
         "destination", type=Path)
@@ -722,6 +795,8 @@ def main():
     base = args.base.resolve()
     if args.command == "init":
         initialize(base, args.system, args.offline_root)
+    elif args.command == "recover":
+        print(json.dumps(recover(base)))
     elif args.command == "root-request":
         request_root(base)
     elif args.command == "sign-root":

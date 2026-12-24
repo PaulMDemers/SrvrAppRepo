@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import fcntl
+import publisher_io as durable
 import hashlib
 import json
 import os
@@ -33,6 +34,8 @@ def generate_key(state, name):
         os.fchmod(stream.fileno(), 0o600)
         stream.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                        serialization.NoEncryption()))
+        stream.flush()
+        os.fsync(stream.fileno())
     return key
 
 
@@ -54,8 +57,10 @@ def _save_once(path, data):
     with tempfile.TemporaryDirectory(dir=path.parent) as work:
         staged = Path(work) / "new"
         staged.write_bytes(data)
+        durable.sync(staged)
         try:
             os.link(staged, path)
+            durable.sync(path.parent)
         except FileExistsError:
             if path.is_symlink() or path.read_bytes() != data:
                 raise ValueError(f"conflicting root exchange file at {path}")
@@ -93,7 +98,8 @@ def prepare_root(state, version):
             for role in ONLINE:
                 generate_key(staged, role)
             (staged / "request.json").write_bytes(_encode(_request(state, version, staged)))
-            staged.rename(keys)
+            durable.tree(staged)
+            durable.move(staged, keys)
     if keys.is_symlink() or (keys / "root.pem").exists():
         raise ValueError("expected a prepared directory with online keys only")
     data = _encode(_request(state, version, keys))
@@ -174,7 +180,8 @@ def sign_root(base, path, expected, adopt=False):
                     document.sign(previous, append=True)
                 (staged / "request.json").write_bytes(data)
                 (staged / "root.json").write_bytes(document.to_bytes(SERIALIZER))
-                staged.rename(destination)
+                durable.tree(staged)
+                durable.move(staged, destination)
         approved = (destination / "root.json").read_bytes()
         key = role_signer(destination, "root").public_key
         document = Metadata.from_bytes(approved)

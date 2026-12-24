@@ -5,6 +5,14 @@ test checks files, release history and key availability without publishing,
 starting a service, generating keys or contacting a remote repository.
 A successful drill does not authorize cutover.
 
+For a local interruption, [recover pending publications](publisher-recovery.md)
+before deciding to restore a backup. A package key rotation or revocation
+can change policy without increasing the catalog generation. Record the
+exported policy digest separately after each change. Supply
+`--policy-sha256 DIGEST` to `backup.py verify`, `drill` and `restore` to
+require that exact policy. Historical inventory checks can include revoked
+packages. Run `repo.py check` and channel health checks before cutover.
+
 ## Prepare a recovery record
 
 Use the [matched build and Python environment](../README.md#build-a-development-mirror).

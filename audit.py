@@ -24,8 +24,8 @@ import repo
 from system_install import MirrorFetcher
 
 
-def public_pin(path, tree):
-    require(not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= 4096,
+def public_pin(path, tree, limit=4096):
+    require(not path.is_symlink() and path.is_file() and 0 < path.stat().st_size <= limit,
             f"missing, linked or oversized public pin {path}")
     if tree is not None:
         require(not path.resolve().is_relative_to(tree.resolve()), "use independent public pins outside the release")
@@ -104,8 +104,11 @@ def audit(path, root, publisher, *, scope="profile", minimum_generation=1, minim
     pinned = public_pin(root, tree)
     authority = Metadata.from_bytes(pinned).signed
     require(isinstance(authority, Root), "expected a public TUF root")
-    pub = public_pin(publisher, tree)
-    pem = publisher_pem(pub)
+    pub = public_pin(publisher, tree, 65536)
+    if pub.startswith(repo.PREFIX):
+        pem = repo.Policy(pub, scope).data
+    else:
+        pem = publisher_pem(pub)
     if fetcher:
         documents, current, delegated = remote_metadata(fetcher)
     require(not delegated or scope == "profile", "system releases cannot delegate targets")

@@ -18,6 +18,7 @@ import threading
 import time
 
 import repo
+import publisher
 import mirror_tls
 import pack_tree
 
@@ -339,7 +340,19 @@ echo browser-launch-ok
             "disable.sh": b"service ca-refresh check-config\nservice disable ca-refresh\n",
         })
     else:
+        pins = {}
+        if not system and "delegated" not in repo.read_catalog(base / "private"):
+            rotated = publisher.change(base, "rotate")
+            revoked = repo.Policy(rotated.data + b"revoke example.hello 1.0.0 1\n", "profile")
+            pins = {"rotate.pin": rotated.data, "revoke.pin": revoked.data}
+            second = second.replace("srvpkg install --repo", f"""srvpkg publisher-policy /fat/repo/rotate.pin {rotated.digest} || exit 1
+srvpkg install --repo""")
+            second = second.replace("echo repository-rollback-ok", f"""srvpkg publisher-policy /fat/repo/revoke.pin {revoked.digest} || exit 1
+if srvpkg verify /fat/repo/hello.srvpkg; then exit 1; fi
+if srvapp run example.hello -- --check; then exit 1; fi
+echo repository-rollback-ok""")
         image.add_directory_files("repo", {
+            **pins,
             **({} if system else {"ca.pem": (base / "private/tls/ca.pem").read_bytes()}),
             "other.pem": (base / "private/other/ca.pem").read_bytes(),
             "root.json": (base / "private/root.json").read_bytes(),
@@ -945,7 +958,9 @@ def boot(base, disk, iso, system=False, automatic=False, background=False, catal
             else:
                 if not system:
                     repo.publish(base, [], rotate=True)
-                repo.publish(base, [repo.hello(base, 2)])
+                    repo.publish(base, [repo.hello(base, 2), repo.build_app(base, "postcard", 2, hello_revision=2)])
+                else:
+                    repo.publish(base, [repo.hello(base, 2)])
             send("run /fat/bin/sh /fat/repo/second.sh", b"repository-rollback-ok", b"example.hello\t1.0.0-2",
                  b"Activated system CA generation 2." if automatic else b"Repository generation 2:" if system else b"Root version: 2",
                  b"Activated example.hello 1.0.0-1", b"Bundle resource: Hello from SrvrOS!")
