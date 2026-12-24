@@ -1,4 +1,5 @@
 """Build both development mirrors and verify their loopback channel servers."""
+from contextlib import chdir
 import json
 import select
 from pathlib import Path
@@ -16,8 +17,10 @@ import repo
 class ReferenceTest(unittest.TestCase):
     def test_build_and_serve_distinct_channels(self):
         with tempfile.TemporaryDirectory() as work:
-            root = Path(work) / "example"
-            report = reference.create(root)
+            root = Path(work) / "build/reference"
+            with chdir(work):
+                report = reference.create(Path("build/reference"))
+            self.assertEqual(report, root.resolve() / "verification.json")
             result = json.loads(report.read_bytes())
             self.assertEqual(result["profile"]["packages"], 3)
             self.assertEqual(result["system"]["packages"], 2)

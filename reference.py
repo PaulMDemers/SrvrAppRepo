@@ -20,6 +20,9 @@ def create(root, *, system_origin="https://10.0.2.2:9443"):
     # Claim a new directory before generating keys. Never reuse a publisher
     # or try to repair or overwrite an interrupted key generation.
     root.mkdir(mode=0o700, parents=True, exist_ok=False)
+    # The package tools run from the sibling SrvrOS checkout. Anchor the
+    # newly claimed directory here before passing any paths to them.
+    root = root.resolve()
     reports = {}
     for scope in ("profile", "system"):
         base = root / scope
